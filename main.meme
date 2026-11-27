@@ -1,11 +1,11 @@
-# main.meme - CLI entry point for meme-transpiler
+# main.meme - CLI entry point for meme-transpiler-c
 use ast
 use stmt
 use checker
-use transpile
+use cgen
 
 function print_usage() -> Void:
-    print "Usage: transpile <file.meme> -o <out.py>"
+    print "Usage: transpile <file.meme> -o <out.c>"
     print "       check <file.meme> [more.meme ...]"
 
 if argument count < 2:
@@ -67,20 +67,20 @@ else if cmd == "transpile":
         exit with code 1
 
     if out_path != "":
-        write file out_path with t_res.python_source
+        write file out_path with t_res.c_source
         define out_dir: String as get_parent_dir(out_path)
         define src_dir: String as get_parent_dir(file_path)
         for each mod in t_res.used_modules:
             define mod_meme: String as src_dir + "/" + mod + ".meme"
-            define mod_py: String as out_dir + "/" + mod + ".py"
+            define mod_c: String as out_dir + "/" + mod + ".c"
             define mod_res: TranspileResult as transpile_file_to_result(mod_meme)
             if length of string mod_res.error > 0:
                 define m_err: String as "transpile: " + mod_res.error + " (line " + text of mod_res.error_line + ")"
                 print m_err
                 exit with code 1
-            write file mod_py with mod_res.python_source
+            write file mod_c with mod_res.c_source
     else:
-        print t_res.python_source
+        print t_res.c_source
 
     exit with code 0
 

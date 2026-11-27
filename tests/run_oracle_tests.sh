@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+
+if [ ! -f "./transpiler_c_bin" ]; then
+    echo "transpiler_c_bin not found; building..."
+    uv run --project /mnt/ssd/projects/meme meme build main.meme -o transpiler_c_bin
+fi
+
+TMP_DIR=$(mktemp -d -t meme_oracle_XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+passed=0
+failed=0
+
+run_oracle_case() {
+    local name="$1"
+    local source_file="$2"
+    shift 2
+    local argv=("$@")
+
+    echo -n "Running oracle test: $name ... "
+
+    # 1. Reference compile & build
+    uv run --project /mnt/ssd/projects/meme meme compile "$source_file" --provider heuristic --target c -o "$TMP_DIR/a.c"
+    gcc -O2 "$TMP_DIR/a.c" -lm -o "$TMP_DIR/a"
+
+    # 2. Transpiler compile & build
+    "$REPO_DIR/transpiler_c_bin" transpile "$source_file" -o "$TMP_DIR/b.c"
+    gcc -O2 "$TMP_DIR/b.c" -lm -o "$TMP_DIR/b"
+
+    # 3. Execute reference in TMP_DIR
+    set +e
+    if [ ${#argv[@]} -gt 0 ]; then
+        (cd "$TMP_DIR" && ./a "${argv[@]}") > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        local a_code=$?
+    else
+        (cd "$TMP_DIR" && ./a) > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        local a_code=$?
+    fi
+
+    # Clean up any leftover json files from test
+    rm -f "$TMP_DIR/tmp_profile.json" "$TMP_DIR/tmp_order_540.json" tmp_profile.json tmp_order_540.json
+
+    # 4. Execute transpiled binary in TMP_DIR
+    if [ ${#argv[@]} -gt 0 ]; then
+        (cd "$TMP_DIR" && ./b "${argv[@]}") > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        local b_code=$?
+    else
+        (cd "$TMP_DIR" && ./b) > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        local b_code=$?
+    fi
+
+    # Clean up any leftover json files from test
+    rm -f "$TMP_DIR/tmp_profile.json" "$TMP_DIR/tmp_order_540.json" tmp_profile.json tmp_order_540.json
+    set -e
+
+    # 5. Compare stdout
+    if ! diff -u "$TMP_DIR/a.out" "$TMP_DIR/b.out" > "$TMP_DIR/diff.log"; then
+        echo "FAILED (stdout mismatch)"
+        cat "$TMP_DIR/diff.log"
+        failed=$((failed + 1))
+        return 1
+    fi
+
+    # 6. Compare exit code
+    if [ "$a_code" -ne "$b_code" ]; then
+        echo "FAILED (exit code mismatch: reference=$a_code, transpiled=$b_code)"
+        failed=$((failed + 1))
+        return 1
+    fi
+
+    echo "PASS"
+    passed=$((passed + 1))
+}
+
+echo "=== MEMELANG C-TRANSPILER ORACLE ACCEPTANCE SUITE ==="
+
+# 1. Hello World
+run_oracle_case "hello" "/mnt/ssd/projects/meme/examples/hello.meme"
+
+# 2. FizzBuzz
+run_oracle_case "fizzbuzz" "/mnt/ssd/projects/meme/examples/fizzbuzz.meme"
+
+# 3. 512 CLI Argument Router (no args, 1 arg, 2 args)
+run_oracle_case "512_cli_router_no_args" "/mnt/ssd/projects/meme/examples/advanced/512_cli_argument_router.meme"
+run_oracle_case "512_cli_router_1_arg" "/mnt/ssd/projects/meme/examples/advanced/512_cli_argument_router.meme" "deploy"
+run_oracle_case "512_cli_router_2_args" "/mnt/ssd/projects/meme/examples/advanced/512_cli_argument_router.meme" "deploy" "prod"
+
+# 4. 538 Recursive Optional Record
+run_oracle_case "538_recursive_optional" "/mnt/ssd/projects/meme/examples/advanced/538_recursive_optional.meme"
+
+# 5. 539 JSON Record Collections
+run_oracle_case "539_json_record_collections" "/mnt/ssd/projects/meme/examples/advanced/539_json_record_collections.meme"
+
+# 6. 540 JSON Nested Records
+run_oracle_case "540_json_nested_records" "/mnt/ssd/projects/meme/examples/advanced/540_json_nested_records.meme"
+
+# 7. 541 SHA256
+run_oracle_case "541_sha256" "/mnt/ssd/projects/meme/projects/meme-parser/examples/541_sha256.meme"
+
+echo ""
+echo "=== Summary ==="
+echo "Total passed: $passed"
+echo "Total failed: $failed"
+
+if [ "$failed" -gt 0 ]; then
+    exit 1
+fi
+
+echo "ALL ORACLE TESTS PASSED."
+exit 0
