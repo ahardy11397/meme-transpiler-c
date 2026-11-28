@@ -502,6 +502,58 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if a_res.inferred_type != "Int" and a_res.inferred_type != "unknown":
                     append TypeError(line=expr.line, message="argument index must be Int, got " + a_res.inferred_type) to errs
             return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "trim":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "String" and t != "unknown":
+                    append TypeError(line=expr.line, message="trim requires String operand, got " + t) to errs
+            return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "split":
+            define errs: List<TypeError> as empty List<TypeError>
+            if length of expr.children >= 2:
+                define t_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+                define s_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                for each e in s_res.errors:
+                    append e to errs
+                if t_res.inferred_type != "String" and t_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="split target must be String, got " + t_res.inferred_type) to errs
+                if s_res.inferred_type != "String" and s_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="split separator must be String, got " + s_res.inferred_type) to errs
+            return InferResult(inferred_type="List<String>", errors=errs)
+        if expr.value == "join":
+            define errs: List<TypeError> as empty List<TypeError>
+            if length of expr.children >= 2:
+                define i_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+                define s_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+                for each e in i_res.errors:
+                    append e to errs
+                for each e in s_res.errors:
+                    append e to errs
+                if i_res.inferred_type != "List<String>" and i_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="join items must be List<String>, got " + i_res.inferred_type) to errs
+                if s_res.inferred_type != "String" and s_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="join separator must be String, got " + s_res.inferred_type) to errs
+            return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "format_decimals":
+            define errs: List<TypeError> as empty List<TypeError>
+            if length of expr.children >= 2:
+                define t_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+                define d_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                for each e in d_res.errors:
+                    append e to errs
+                if t_res.inferred_type != "Float" and t_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="format target must be Float, got " + t_res.inferred_type) to errs
+                if d_res.inferred_type != "Int" and d_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="format decimals must be Int, got " + d_res.inferred_type) to errs
+            return InferResult(inferred_type="String", errors=errs)
         if expr.value starts with "read ":
             define r_len: Int as length of string expr.value
             if r_len > 5:
@@ -521,8 +573,8 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             define rjs_len: Int as length of string expr.value
             define rjs_name: String as slice expr.value from 19 to rjs_len
             if length of expr.children > 1 and expr.children[1].value == "nothing":
-                return ok_infer("List<" + rjs_name + ">")
-            return ok_infer("Optional<List<" + rjs_name + ">>")
+                return ok_infer("Optional<List<" + rjs_name + ">>")
+            return ok_infer("List<" + rjs_name + ">")
         if expr.value starts with "read_json_file: ":
             define fj_len: Int as length of string expr.value
             define fj_t: String as slice expr.value from 16 to fj_len
@@ -588,6 +640,8 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             return InferResult(inferred_type="Bool", errors=errs)
         if op == "or else":
             if left_t starts with "Optional<":
+                if right_t == "nothing" or right_t == "Optional<Void>":
+                    return InferResult(inferred_type=left_t, errors=errs)
                 define opt_inner: String as element_type_of(left_t)
                 if not types_compatible(opt_inner, right_t) and right_t != "unknown" and opt_inner != "unknown":
                     append TypeError(line=expr.line, message="or else default expression type " + right_t + " does not match Optional payload type " + opt_inner) to errs
@@ -597,6 +651,12 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             else:
                 append TypeError(line=expr.line, message="or else requires Optional operand, got " + left_t) to errs
                 return InferResult(inferred_type=right_t, errors=errs)
+        if op == "starts with" or op == "ends with":
+            if left_t != "String" and left_t != "unknown":
+                append TypeError(line=expr.line, message=op + " target must be String, got " + left_t) to errs
+            if right_t != "String" and right_t != "unknown":
+                append TypeError(line=expr.line, message=op + " operand must be String, got " + right_t) to errs
+            return InferResult(inferred_type="Bool", errors=errs)
         if op == "contains":
             if left_t == "String":
                 if right_t != "String" and right_t != "unknown":
@@ -789,7 +849,7 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
         else:
             define tgt_t: String as value of v_opt
             if tgt_t starts with "List<":
-                if val_t != "Int" and val_t != "unknown":
+                if stmt.child is not nothing and val_t != "Int" and val_t != "unknown":
                     append TypeError(line=stmt.line, message="list remove index must be Int, got " + val_t) to errs
             else if tgt_t starts with "Set<":
                 define elem_t: String as element_type_of(tgt_t)
@@ -1048,13 +1108,18 @@ function resolve_module_path(base_dir: String, mod_name: String) -> String:
         define ch: String as char at i of mod_name
         if ch != " ":
             set clean_mod to clean_mod + ch
+    define with_ext: String as clean_mod
+    if not (clean_mod ends with ".meme"):
+        set with_ext to clean_mod + ".meme"
     define raw: String as ""
-    if base_dir == "." or length of string base_dir == 0:
-        set raw to clean_mod + ".meme"
+    if with_ext starts with "/":
+        set raw to with_ext
+    else if base_dir == "." or length of string base_dir == 0:
+        set raw to with_ext
     else if base_dir == "/":
-        set raw to "/" + clean_mod + ".meme"
+        set raw to "/" + with_ext
     else:
-        set raw to base_dir + "/" + clean_mod + ".meme"
+        set raw to base_dir + "/" + with_ext
     return normalize_file_path(raw)
 
 function load_module(mod_name: String, base_dir: String, call_stack: List<String>, stack_names: List<String>, use_line: Int, cache: List<ModuleExports>) -> ModuleExports:
@@ -1213,7 +1278,7 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
         else if stmt.kind == "function":
             define fn_name: String as stmt.value
             if fn_name == "main":
-                append TypeError(line=stmt.line, message="do not define main() — Memelang programs are top-level statements") to all_errors
+                append TypeError(line=stmt.line, message="do not define main() -- Memelang programs are top-level statements") to all_errors
             if has_function(functions, fn_name):
                 append TypeError(line=stmt.line, message="duplicate function " + fn_name) to all_errors
             else:

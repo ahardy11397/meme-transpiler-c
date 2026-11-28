@@ -424,11 +424,17 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                     break
             if from_pos != -1:
                 set is_handled to true
-                define expr_res: ParseExprResult as parse_expr(l_tokens, 1, from_pos)
                 define target_str: String as tokens_to_string(l_tokens, from_pos + 1, num_toks)
-                define stmt_node: Node as make_node("remove", target_str, stmt_line, optional expr_res.node, empty_nodes)
-                append stmt_node to statements
-                set idx to idx + 1
+                if l_tokens[1].value == "last" and (from_pos == 2 or (from_pos == 3 and (l_tokens[2].value == "item" or l_tokens[2].value == "element"))):
+                    define empty_child: Optional<Node> as nothing
+                    define stmt_node: Node as make_node("remove", target_str, stmt_line, empty_child, empty_nodes)
+                    append stmt_node to statements
+                    set idx to idx + 1
+                else:
+                    define expr_res: ParseExprResult as parse_expr(l_tokens, 1, from_pos)
+                    define stmt_node: Node as make_node("remove", target_str, stmt_line, optional expr_res.node, empty_nodes)
+                    append stmt_node to statements
+                    set idx to idx + 1
 
         # 17. assert <expr>
         else if tok.value == "assert":

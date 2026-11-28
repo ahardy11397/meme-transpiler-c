@@ -4,9 +4,11 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
-if [ ! -f "./transpiler_c_bin" ]; then
-    echo "transpiler_c_bin not found; building..."
-    uv run --project /mnt/ssd/projects/meme meme build main.meme -o transpiler_c_bin
+TRANSPILER_BIN="${TRANSPILER_BIN:-$REPO_DIR/transpiler_c_bin}"
+
+if [ ! -f "$TRANSPILER_BIN" ]; then
+    echo "$TRANSPILER_BIN not found; building..."
+    uv run --project /mnt/ssd/projects/meme meme build main.meme -o "$TRANSPILER_BIN"
 fi
 
 TMP_DIR=$(mktemp -d -t meme_oracle_XXXXXX)
@@ -28,7 +30,7 @@ run_oracle_case() {
     gcc -O2 "$TMP_DIR/a.c" -lm -o "$TMP_DIR/a"
 
     # 2. Transpiler compile & build
-    "$REPO_DIR/transpiler_c_bin" transpile "$source_file" -o "$TMP_DIR/b.c"
+    "$TRANSPILER_BIN" transpile "$source_file" -o "$TMP_DIR/b.c"
     gcc -O2 "$TMP_DIR/b.c" -lm -o "$TMP_DIR/b"
 
     # 3. Execute reference in TMP_DIR
@@ -100,6 +102,12 @@ run_oracle_case "540_json_nested_records" "/mnt/ssd/projects/meme/examples/advan
 
 # 7. 541 SHA256
 run_oracle_case "541_sha256" "/mnt/ssd/projects/meme/projects/meme-parser/examples/541_sha256.meme"
+
+# 8. 527 JSON Records (format with decimals)
+run_oracle_case "527_json_records" "/mnt/ssd/projects/meme/examples/advanced/527_json_records.meme"
+
+# 9. Parent-relative use
+run_oracle_case "parent_relative_probe" "$REPO_DIR/tests/fixtures/parent_relative/nested/probe.meme"
 
 echo ""
 echo "=== Summary ==="

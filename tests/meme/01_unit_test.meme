@@ -37,12 +37,12 @@ test transpiler_unit_and_refusal:
     define err_res: TranspileResult as transpile_file_to_result("tests/tmp/err_prog.meme")
     assert length of string err_res.error > 0
 
-    # 4. Out-of-scope construct (parent-relative use) refusal
-    define rel_prog: String as "use ../outside_module\n"
+    # 4. Out-of-scope construct (absolute use) refusal
+    define rel_prog: String as "use /outside_module\n"
     write file "tests/tmp/rel_prog.meme" with rel_prog
     define rel_res: TranspileResult as transpile_file_to_result("tests/tmp/rel_prog.meme")
     assert length of string rel_res.error > 0
-    assert rel_res.error == "construct 'parent-relative use' is outside the transpiler subset"
+    assert rel_res.error == "construct 'absolute use' is outside the transpiler subset"
 
     # Clean up fixtures in tests/tmp
     delete file "tests/tmp/prog1.meme"

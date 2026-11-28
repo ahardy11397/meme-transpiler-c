@@ -376,6 +376,11 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     append "file_exists" to unary_vals
                     append u_tok.line to unary_lines
                     set cur_pos to cur_pos + 2
+                else if u_tok.value == "trim":
+                    append "builtin" to unary_kinds
+                    append "trim" to unary_vals
+                    append u_tok.line to unary_lines
+                    set cur_pos to cur_pos + 1
                 else:
                     break
 
@@ -460,13 +465,31 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                 if from_pos != -1 and to_pos != -1 and from_pos < to_pos:
                     define s_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, from_pos)
                     define a_res: ParseExprResult as parse_expr(tokens, from_pos + 1, to_pos)
-                    define b_res: ParseExprResult as parse_postfix_operand(tokens, to_pos + 1, end_pos, paren_map, pos)
+                    define b_end: Int as end_pos
+                    define scan_b: Int as to_pos + 1
+                    while scan_b < end_pos:
+                        define b_off: Int as scan_b - pos
+                        if b_off >= 0 and b_off < length of paren_map and paren_map[b_off] != -1:
+                            set scan_b to paren_map[b_off] + 1
+                        else:
+                            define bv: String as tokens[scan_b].value
+                            if bv == "==" or bv == "!=" or bv == "<" or bv == ">" or bv == "<=" or bv == ">=" or bv == "contains" or bv == "is" or bv == "and" or bv == "or":
+                                set b_end to scan_b
+                                break
+                            if bv == "starts" and scan_b + 1 < end_pos and tokens[scan_b + 1].value == "with":
+                                set b_end to scan_b
+                                break
+                            if bv == "ends" and scan_b + 1 < end_pos and tokens[scan_b + 1].value == "with":
+                                set b_end to scan_b
+                                break
+                            set scan_b to scan_b + 1
+                    define b_res: ParseExprResult as parse_expr(tokens, to_pos + 1, b_end)
                     define ch_list: List<Node> as empty List<Node>
                     append s_res.node to ch_list
                     append a_res.node to ch_list
                     append b_res.node to ch_list
                     set prim_node to make_block("builtin", "slice", tok.line, ch_list)
-                    set cur_pos to b_res.next_pos
+                    set cur_pos to b_end
             else if tok.value == "index" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
                 define in_pos: Int as -1
                 define scan_i: Int as cur_pos + 2
@@ -549,6 +572,105 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     define type_val: String as tokens[cur_pos + 1].value
                     set prim_node to make_leaf("builtin", "read " + type_val, tok.line)
                     set cur_pos to cur_pos + 2
+            else if tok.value == "split":
+                define by_pos: Int as -1
+                define scan_i: Int as cur_pos + 1
+                while scan_i < end_pos:
+                    define scan_off: Int as scan_i - pos
+                    if scan_off >= 0 and scan_off < length of paren_map and paren_map[scan_off] != -1:
+                        set scan_i to paren_map[scan_off] + 1
+                    else:
+                        if (tokens[scan_i].value == "by" or tokens[scan_i].value == "with" or tokens[scan_i].value == "on") and by_pos == -1:
+                            set by_pos to scan_i
+                            break
+                        set scan_i to scan_i + 1
+                if by_pos != -1:
+                    define tgt_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, by_pos)
+                    define sep_end: Int as end_pos
+                    define scan_s: Int as by_pos + 1
+                    while scan_s < end_pos:
+                        define s_off: Int as scan_s - pos
+                        if s_off >= 0 and s_off < length of paren_map and paren_map[s_off] != -1:
+                            set scan_s to paren_map[s_off] + 1
+                        else:
+                            define sv: String as tokens[scan_s].value
+                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "is" or sv == "and" or sv == "or":
+                                set sep_end to scan_s
+                                break
+                            if sv == "starts" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
+                                set sep_end to scan_s
+                                break
+                            if sv == "ends" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
+                                set sep_end to scan_s
+                                break
+                            set scan_s to scan_s + 1
+                    define sep_res: ParseExprResult as parse_expr(tokens, by_pos + 1, sep_end)
+                    define ch_list: List<Node> as empty List<Node>
+                    append tgt_res.node to ch_list
+                    append sep_res.node to ch_list
+                    set prim_node to make_block("builtin", "split", tok.line, ch_list)
+                    set cur_pos to sep_end
+            else if tok.value == "join":
+                define with_pos: Int as -1
+                define scan_i: Int as cur_pos + 1
+                while scan_i < end_pos:
+                    define scan_off: Int as scan_i - pos
+                    if scan_off >= 0 and scan_off < length of paren_map and paren_map[scan_off] != -1:
+                        set scan_i to paren_map[scan_off] + 1
+                    else:
+                        if (tokens[scan_i].value == "with" or tokens[scan_i].value == "by") and with_pos == -1:
+                            set with_pos to scan_i
+                            break
+                        set scan_i to scan_i + 1
+                if with_pos != -1:
+                    define items_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, with_pos)
+                    define sep_end: Int as end_pos
+                    define scan_s: Int as with_pos + 1
+                    while scan_s < end_pos:
+                        define s_off: Int as scan_s - pos
+                        if s_off >= 0 and s_off < length of paren_map and paren_map[s_off] != -1:
+                            set scan_s to paren_map[s_off] + 1
+                        else:
+                            define sv: String as tokens[scan_s].value
+                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "is" or sv == "and" or sv == "or":
+                                set sep_end to scan_s
+                                break
+                            if sv == "starts" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
+                                set sep_end to scan_s
+                                break
+                            if sv == "ends" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
+                                set sep_end to scan_s
+                                break
+                            set scan_s to scan_s + 1
+                    define sep_res: ParseExprResult as parse_expr(tokens, with_pos + 1, sep_end)
+                    define ch_list: List<Node> as empty List<Node>
+                    append items_res.node to ch_list
+                    append sep_res.node to ch_list
+                    set prim_node to make_block("builtin", "join", tok.line, ch_list)
+                    set cur_pos to sep_end
+            else if tok.value == "format":
+                define with_pos: Int as -1
+                define dec_pos: Int as -1
+                define scan_i: Int as cur_pos + 1
+                while scan_i < end_pos:
+                    define scan_off: Int as scan_i - pos
+                    if scan_off >= 0 and scan_off < length of paren_map and paren_map[scan_off] != -1:
+                        set scan_i to paren_map[scan_off] + 1
+                    else:
+                        if tokens[scan_i].value == "with" and with_pos == -1:
+                            set with_pos to scan_i
+                        else if (tokens[scan_i].value == "decimals" or tokens[scan_i].value == "decimal") and dec_pos == -1:
+                            set dec_pos to scan_i
+                            break
+                        set scan_i to scan_i + 1
+                if with_pos != -1 and dec_pos != -1 and with_pos < dec_pos:
+                    define tgt_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, with_pos)
+                    define d_res: ParseExprResult as parse_expr(tokens, with_pos + 1, dec_pos)
+                    define ch_list: List<Node> as empty List<Node>
+                    append tgt_res.node to ch_list
+                    append d_res.node to ch_list
+                    set prim_node to make_block("builtin", "format_decimals", tok.line, ch_list)
+                    set cur_pos to dec_pos + 1
             else if tok.kind == "identifier" or tok.value == "true" or tok.value == "false" or tok.value == "value" or tok.value == "the":
                 set prim_node to make_leaf("identifier", tok.value, tok.line)
                 set cur_pos to cur_pos + 1
@@ -720,6 +842,20 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     set op_len to 1
                 else if tok.value == "==" or tok.value == "!=" or tok.value == "<" or tok.value == ">" or tok.value == "<=" or tok.value == ">=" or tok.value == "contains":
                     set op_str to tok.value
+                    set op_prec to 3
+                    set op_len to 1
+                else if (tok.value == "starts" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "with") or (tok.value == "ends" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "with"):
+                    if tok.value == "starts":
+                        set op_str to "starts with"
+                    else:
+                        set op_str to "ends with"
+                    set op_prec to 3
+                    set op_len to 2
+                else if tok.value == "starts_with" or tok.value == "ends_with":
+                    if tok.value == "starts_with":
+                        set op_str to "starts with"
+                    else:
+                        set op_str to "ends with"
                     set op_prec to 3
                     set op_len to 1
                 else if tok.value == "+" or tok.value == "-":

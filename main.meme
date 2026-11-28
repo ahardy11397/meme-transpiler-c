@@ -4,6 +4,20 @@ use stmt
 use checker
 use cgen
 
+function module_basename(mod: String) -> String:
+    define last_slash: Int as -1
+    define l: Int as length of string mod
+    for i from 0 to l - 1:
+        if char at i of mod == "/":
+            set last_slash to i
+    define name: String as mod
+    if last_slash != -1 and last_slash + 1 < l:
+        set name to slice mod from last_slash + 1 to l
+    if name ends with ".meme":
+        define nl: Int as length of string name
+        return slice name from 0 to nl - 5
+    return name
+
 function print_usage() -> Void:
     print "Usage: transpile <file.meme> -o <out.c>"
     print "       check <file.meme> [more.meme ...]"
@@ -71,8 +85,9 @@ else if cmd == "transpile":
         define out_dir: String as get_parent_dir(out_path)
         define src_dir: String as get_parent_dir(file_path)
         for each mod in t_res.used_modules:
-            define mod_meme: String as src_dir + "/" + mod + ".meme"
-            define mod_c: String as out_dir + "/" + mod + ".c"
+            define mod_meme: String as resolve_module_path(src_dir, mod)
+            define base_name: String as module_basename(mod)
+            define mod_c: String as out_dir + "/" + base_name + ".c"
             define mod_res: TranspileResult as transpile_file_to_result(mod_meme)
             if length of string mod_res.error > 0:
                 define m_err: String as "transpile: " + mod_res.error + " (line " + text of mod_res.error_line + ")"

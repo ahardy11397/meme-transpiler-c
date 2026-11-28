@@ -1,5 +1,6 @@
 # cgen.meme - Memelang to C11 transpiler
 use ast
+use keywords
 use lexer
 use expr
 use stmt
@@ -26,6 +27,36 @@ record StmtResult:
     used_modules: List<String>
     error: String
     error_line: Int
+
+record ModuleCollector:
+    visited: List<String>
+    order: List<String>
+
+function collect_modules_step(mod_path: String, col: ModuleCollector) -> ModuleCollector:
+    for each v in col.visited:
+        if v == mod_path:
+            return col
+    define new_visited: List<String> as col.visited
+    append mod_path to new_visited
+    define cur_col: ModuleCollector as ModuleCollector(visited=new_visited, order=col.order)
+
+    define m_opt: Optional<Node> as parse_file(mod_path)
+    if m_opt is not nothing:
+        define m_root: Node as value of m_opt
+        define m_dir: String as get_parent_dir(mod_path)
+        for each s in m_root.children:
+            if s.kind == "use":
+                define m_name: String as ""
+                for i from 0 to length of string s.value - 1:
+                    define ch: String as char at i of s.value
+                    if ch != " ":
+                        set m_name to m_name + ch
+                define child_path: String as resolve_module_path(m_dir, m_name)
+                set cur_col to collect_modules_step(child_path, cur_col)
+
+    define final_order: List<String> as cur_col.order
+    append mod_path to final_order
+    return ModuleCollector(visited=cur_col.visited, order=final_order)
 
 function is_c_keyword(name: String) -> Bool:
     if name == "auto" or name == "break" or name == "case" or name == "char" or name == "const":
@@ -1269,9 +1300,12 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string a_res.error > 0:
                 return a_res
             define acode: String as a_res.code
-            if a.kind == "identifier" and fn_opt is not nothing and arg_idx < num_params:
+            if fn_opt is not nothing and arg_idx < num_params:
                 define pt: String as (value of fn_opt).param_types[arg_idx]
-                set acode to c_copy_expr(acode, pt, records)
+                if acode == "{0}" and pt starts with "Optional<":
+                    set acode to "(" + c_type(pt) + "){0}"
+                else if a.kind == "identifier":
+                    set acode to c_copy_expr(acode, pt, records)
             append acode to arg_codes
             set arg_idx to arg_idx + 1
         define joined: String as join_comma(arg_codes)
@@ -1360,6 +1394,8 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 return ExprResult(code="_meme_int_mod(" + l_res.code + ", " + r_res.code + ")", inferred_type="Int", error="", error_line=0)
             return ExprResult(code="fmod(" + l_res.code + ", " + r_res.code + ")", inferred_type="Float", error="", error_line=0)
         if op == "or else":
+            if r_res.code == "{0}" or expr.children[1].kind == "nothing" or rt == "nothing" or rt == "Optional<Void>" or rt == "Optional<unknown>":
+                return ExprResult(code=l_res.code, inferred_type=lt, error="", error_line=0)
             define or_left: String as l_res.code
             define opt_elem: String as ""
             define is_rec: Bool as false
@@ -1378,6 +1414,11 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if is_rec:
                 return ExprResult(code="((" + or_left + ").present ? *((" + or_left + ").value) : (" + r_res.code + "))", inferred_type=opt_elem, error="", error_line=0)
             return ExprResult(code="((" + or_left + ").present ? (" + or_left + ").value : (" + r_res.code + "))", inferred_type=opt_elem, error="", error_line=0)
+
+        if op == "starts with":
+            return ExprResult(code="_meme_starts_with(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
+        if op == "ends with":
+            return ExprResult(code="_meme_ends_with_ci(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
 
         if op == "contains":
             if lt starts with "Set<":
@@ -1508,6 +1549,43 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string a_res.error > 0:
                 return a_res
             return ExprResult(code="_meme_arg_at(" + a_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "trim":
+            if expr.child is nothing:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_trim(" + t_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "split":
+            if length of expr.children < 2:
+                return ExprResult(code="_meme_list_String_new()", inferred_type="List<String>", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(expr.children[0], symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            define s_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
+            if length of string s_res.error > 0:
+                return s_res
+            return ExprResult(code="_meme_str_split(" + t_res.code + ", " + s_res.code + ")", inferred_type="List<String>", error="", error_line=0)
+        if bname == "join":
+            if length of expr.children < 2:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define i_res: ExprResult as transpile_expr(expr.children[0], symbols, records, functions)
+            if length of string i_res.error > 0:
+                return i_res
+            define s_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
+            if length of string s_res.error > 0:
+                return s_res
+            return ExprResult(code="_meme_str_join(" + i_res.code + ", " + s_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "format_decimals":
+            if length of expr.children < 2:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(expr.children[0], symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            define d_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
+            if length of string d_res.error > 0:
+                return d_res
+            return ExprResult(code="_meme_format_float(" + t_res.code + ", " + d_res.code + ")", inferred_type="String", error="", error_line=0)
         if bname == "read_file":
             if expr.child is nothing:
                 return ExprResult(code="{0}", inferred_type="Optional<String>", error="", error_line=0)
@@ -1647,6 +1725,7 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
         append "static " + c_type(ret_t) + " " + c_ident(fn_name) + "(" + joined_p + ") {" to out_lines
 
         define fn_syms: List<VarSymbol> as symbols
+        append VarSymbol(name="@return", var_type=ret_t, depth=0) to fn_syms
         for i from 0 to num_p - 1:
             define pn: String as p_names[i]
             define pt: String as p_types[i]
@@ -1724,6 +1803,13 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
         if dot_pos != -1 and (bracket_pos == -1 or dot_pos < bracket_pos):
             define base_name: String as trim (slice target_str from 0 to dot_pos)
             define f_name: String as trim (slice target_str from dot_pos + 1 to length of string target_str)
+            define opt_b_t: Optional<String> as lookup_symbol(symbols, base_name)
+            if opt_b_t is not nothing and val_code == "{0}":
+                define r_opt: Optional<RecordDef> as find_record(records, value of opt_b_t)
+                if r_opt is not nothing:
+                    for each rf in (value of r_opt).fields:
+                        if rf.name == f_name and rf.field_type starts with "Optional<":
+                            set val_code to "(" + c_type(rf.field_type) + "){0}"
             append pad + c_ident(base_name) + "." + c_ident(f_name) + " = " + val_code + ";" to out_lines
         else if bracket_pos != -1:
             define base_name: String as trim (slice target_str from 0 to bracket_pos)
@@ -1757,6 +1843,8 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
                 set v_t to value of opt_var_t
             if stmt.child is not nothing and (value of stmt.child).kind == "identifier":
                 set val_code to c_copy_expr(val_code, v_t, records)
+            else if val_code == "{0}" and v_t starts with "Optional<":
+                set val_code to "(" + c_type(v_t) + "){0}"
             append pad + c_ident(var_name) + " = " + val_code + ";" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
@@ -1821,7 +1909,10 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             define mel: String as mangle_type(element_type_of(sym_t))
             if mel == "" or mel == "unknown":
                 set mel to mangle_type(val_t)
-            append pad + "_meme_list_" + mel + "_remove(&" + c_ident(tgt) + ", " + val_code + ");" to out_lines
+            if stmt.child is nothing:
+                append pad + "_meme_list_" + mel + "_remove_last(&" + c_ident(tgt) + ");" to out_lines
+            else:
+                append pad + "_meme_list_" + mel + "_remove(&" + c_ident(tgt) + ", " + val_code + ");" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "print":
@@ -2030,7 +2121,12 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             define r_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
             if length of string r_res.error > 0:
                 return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=r_res.error, error_line=r_res.error_line)
-            append pad + "return " + r_res.code + ";" to out_lines
+            define ret_sym: Optional<String> as lookup_symbol(symbols, "@return")
+            if r_res.code == "{0}" and ret_sym is not nothing:
+                define fn_ret_t: String as value of ret_sym
+                append pad + "return (" + c_type(fn_ret_t) + "){0};" to out_lines
+            else:
+                append pad + "return " + r_res.code + ";" to out_lines
         else:
             append pad + "return;" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
@@ -2077,9 +2173,12 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string a_res.error > 0:
                 return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=a_res.error, error_line=a_res.error_line)
             define acode: String as a_res.code
-            if a.kind == "identifier" and fn_opt is not nothing and arg_idx < num_params:
+            if fn_opt is not nothing and arg_idx < num_params:
                 define pt: String as (value of fn_opt).param_types[arg_idx]
-                set acode to c_copy_expr(acode, pt, records)
+                if acode == "{0}" and pt starts with "Optional<":
+                    set acode to "(" + c_type(pt) + "){0}"
+                else if a.kind == "identifier":
+                    set acode to c_copy_expr(acode, pt, records)
             append acode to arg_codes
             set arg_idx to arg_idx + 1
         define joined: String as join_comma(arg_codes)
@@ -2113,8 +2212,8 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             define ch: String as char at i of stmt.value
             if ch != " ":
                 set mod_str to mod_str + ch
-        if mod_str starts with ".." or mod_str contains "../" or mod_str starts with "/":
-            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'parent-relative use' is outside the transpiler subset", error_line=stmt.line)
+        if mod_str starts with "/":
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'absolute use' is outside the transpiler subset", error_line=stmt.line)
         append mod_str to out_mods
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
@@ -2334,8 +2433,8 @@ function transpile_file_to_result(path: String) -> TranspileResult:
                 define ch: String as char at i of s.value
                 if ch != " ":
                     set m_name to m_name + ch
-            if m_name starts with ".." or m_name contains "../" or m_name starts with "/":
-                return TranspileResult(c_source="", used_modules=empty List<String>, error="construct 'parent-relative use' is outside the transpiler subset", error_line=s.line)
+            if m_name starts with "/":
+                return TranspileResult(c_source="", used_modules=empty List<String>, error="construct 'absolute use' is outside the transpiler subset", error_line=s.line)
 
     define v_res: VerifyResult as verify_file(path)
     if length of v_res.errors > 0:
@@ -2351,25 +2450,25 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     append "List<Float>" to all_types
     append "List<String>" to all_types
     append "List<Bool>" to all_types
+    append "Optional<String>" to all_types
 
     define parent_dir: String as get_parent_dir(path)
+    define init_col: ModuleCollector as ModuleCollector(visited=empty List<String>, order=empty List<String>)
+    define full_col: ModuleCollector as collect_modules_step(path, init_col)
 
-    # Check for use statements and load imported definitions
-    for each s in root.children:
-        if s.kind == "use":
-            define m_name: String as ""
-            for i from 0 to length of string s.value - 1:
-                define ch: String as char at i of s.value
-                if ch != " ":
-                    set m_name to m_name + ch
-            append m_name to used_modules
-            define m_path: String as parent_dir + "/" + m_name + ".meme"
-            define m_node_opt: Optional<Node> as parse_file(m_path)
-            if m_node_opt is not nothing:
-                define m_root: Node as value of m_node_opt
-                for each ms in m_root.children:
-                    set all_types to collect_types_from_stmt(ms, all_types)
-                    if ms.kind == "record":
+    for each m_path in full_col.order:
+        if m_path != path:
+            append m_path to used_modules
+
+    # Load definitions and collect types from all ordered modules (transitive dependencies first, then root file)
+    for each m_path in full_col.order:
+        define m_node_opt: Optional<Node> as parse_file(m_path)
+        if m_node_opt is not nothing:
+            define m_root: Node as value of m_node_opt
+            for each ms in m_root.children:
+                set all_types to collect_types_from_stmt(ms, all_types)
+                if ms.kind == "record":
+                    if not has_record(records, ms.value):
                         define mfdefs: List<FieldDef> as empty List<FieldDef>
                         for each mf in ms.children:
                             if mf.kind == "field":
@@ -2378,7 +2477,9 @@ function transpile_file_to_result(path: String) -> TranspileResult:
                                     set mft to (value of mf.child).value
                                 append FieldDef(name=mf.value, field_type=mft) to mfdefs
                         append RecordDef(name=ms.value, fields=mfdefs) to records
-                    else if ms.kind == "function":
+                else if ms.kind == "function":
+                    define f_opt: Optional<FnDef> as find_function(functions, ms.value)
+                    if f_opt is nothing:
                         define mp_names: List<String> as empty List<String>
                         define mp_types: List<String> as empty List<String>
                         define mret_t: String as "Void"
@@ -2397,38 +2498,6 @@ function transpile_file_to_result(path: String) -> TranspileResult:
                                         set mpt to (value of mp.child).value
                                     append mpt to mp_types
                         append FnDef(name=ms.value, param_names=mp_names, param_types=mp_types, ret_type=mret_t) to functions
-
-    # Also register top-level records and functions in current file and collect types
-    for each s in root.children:
-        set all_types to collect_types_from_stmt(s, all_types)
-        if s.kind == "record":
-            define fdefs: List<FieldDef> as empty List<FieldDef>
-            for each f in s.children:
-                if f.kind == "field":
-                    define ft: String as "unknown"
-                    if f.child is not nothing:
-                        set ft to (value of f.child).value
-                    append FieldDef(name=f.value, field_type=ft) to fdefs
-            append RecordDef(name=s.value, fields=fdefs) to records
-        else if s.kind == "function":
-            define p_names: List<String> as empty List<String>
-            define p_types: List<String> as empty List<String>
-            define ret_t: String as "Void"
-            if s.child is not nothing:
-                define sig: Node as value of s.child
-                define sig_val: String as sig.value
-                if sig_val starts with "-> ":
-                    define sig_l: Int as length of string sig_val
-                    if sig_l > 3:
-                        set ret_t to trim (slice sig_val from 3 to sig_l)
-                for each p in sig.children:
-                    if p.kind == "param":
-                        append p.value to p_names
-                        define pt: String as "unknown"
-                        if p.child is not nothing:
-                            set pt to (value of p.child).value
-                        append pt to p_types
-            append FnDef(name=s.value, param_names=p_names, param_types=p_types, ret_type=ret_t) to functions
 
     # Collect json_records
     define json_records: List<String> as empty List<String>
@@ -2583,88 +2652,84 @@ function transpile_file_to_result(path: String) -> TranspileResult:
             set jp to "void"
         append "static " + c_type(f.ret_type) + " " + c_ident(f.name) + "(" + jp + ");" to out_lines
 
-    # Imported function bodies
-    for each s in root.children:
-        if s.kind == "use":
-            define m_name: String as ""
-            for i from 0 to length of string s.value - 1:
-                define ch: String as char at i of s.value
-                if ch != " ":
-                    set m_name to m_name + ch
-            define m_path: String as parent_dir + "/" + m_name + ".meme"
-            define m_node_opt: Optional<Node> as parse_file(m_path)
-            if m_node_opt is not nothing:
-                define m_root: Node as value of m_node_opt
-                for each ms in m_root.children:
-                    if ms.kind == "function":
+    # Function bodies
+    define emitted_fns: List<String> as empty List<String>
+    for each m_path in full_col.order:
+        define m_node_opt: Optional<Node> as parse_file(m_path)
+        if m_node_opt is not nothing:
+            define m_root: Node as value of m_node_opt
+            for each ms in m_root.children:
+                if ms.kind == "function":
+                    define fn_name: String as ms.value
+                    define already_emitted: Bool as false
+                    for each ef in emitted_fns:
+                        if ef == fn_name:
+                            set already_emitted to true
+                            break
+                    if not already_emitted:
+                        append fn_name to emitted_fns
                         define sub_res: StmtResult as transpile_stmt(ms, symbols, records, functions, 0)
                         if length of string sub_res.error > 0:
                             return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
                         for each l in sub_res.lines:
                             append l to out_lines
 
-    # Current file function bodies
-    for each s in root.children:
-        if s.kind == "function":
-            define sub_res: StmtResult as transpile_stmt(s, symbols, records, functions, 0)
-            if length of string sub_res.error > 0:
-                return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
-            for each l in sub_res.lines:
-                append l to out_lines
-
     # Main function
-    append "int main(int meme_argc, char** meme_argv) {" to out_lines
-    append "    _meme_argc = meme_argc;" to out_lines
-    append "    _meme_argv = meme_argv;" to out_lines
-
-    # Test blocks if any
     define has_tests: Bool as false
+    define has_top_stmts: Bool as false
     for each s in root.children:
         if s.kind == "test":
             set has_tests to true
-            break
+        else if s.kind != "record" and s.kind != "function" and s.kind != "use" and s.kind != "comment":
+            set has_top_stmts to true
 
-    if has_tests:
-        append "    if (meme_argc > 2 && strcmp(meme_argv[1], \"--meme-test\") == 0) {" to out_lines
-        define first_test: Bool as true
+    if has_tests or has_top_stmts:
+        append "int main(int meme_argc, char** meme_argv) {" to out_lines
+        append "    _meme_argc = meme_argc;" to out_lines
+        append "    _meme_argv = meme_argv;" to out_lines
+
+        # Test blocks if any
+        if has_tests:
+            append "    if (meme_argc > 2 && strcmp(meme_argv[1], \"--meme-test\") == 0) {" to out_lines
+            define first_test: Bool as true
+            for each s in root.children:
+                if s.kind == "test":
+                    define t_name: String as s.value
+                    if first_test:
+                        append "        if (strcmp(meme_argv[2], \"" + t_name + "\") == 0) {" to out_lines
+                        set first_test to false
+                    else:
+                        append "        else if (strcmp(meme_argv[2], \"" + t_name + "\") == 0) {" to out_lines
+                    define t_syms: List<VarSymbol> as symbols
+                    for each ts in s.children:
+                        define sub_res: StmtResult as transpile_stmt(ts, t_syms, records, functions, 3)
+                        if length of string sub_res.error > 0:
+                            return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
+                        set t_syms to sub_res.new_symbols
+                        for each l in sub_res.lines:
+                            append l to out_lines
+                    append "            return 0;" to out_lines
+                    append "        }" to out_lines
+            append "        else {" to out_lines
+            append "            fprintf(stderr, \"Unknown test block: %s\\n\", meme_argv[2]);" to out_lines
+            append "            exit(1);" to out_lines
+            append "        }" to out_lines
+            append "    }" to out_lines
+
+        # Top-level statements
         for each s in root.children:
-            if s.kind == "test":
-                define t_name: String as s.value
-                if first_test:
-                    append "        if (strcmp(meme_argv[2], \"" + t_name + "\") == 0) {" to out_lines
-                    set first_test to false
-                else:
-                    append "        else if (strcmp(meme_argv[2], \"" + t_name + "\") == 0) {" to out_lines
-                define t_syms: List<VarSymbol> as symbols
-                for each ts in s.children:
-                    define sub_res: StmtResult as transpile_stmt(ts, t_syms, records, functions, 3)
-                    if length of string sub_res.error > 0:
-                        return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
-                    set t_syms to sub_res.new_symbols
-                    for each l in sub_res.lines:
-                        append l to out_lines
-                append "            return 0;" to out_lines
-                append "        }" to out_lines
-        append "        else {" to out_lines
-        append "            fprintf(stderr, \"Unknown test block: %s\\n\", meme_argv[2]);" to out_lines
-        append "            exit(1);" to out_lines
-        append "        }" to out_lines
-        append "    }" to out_lines
+            if s.kind == "record" or s.kind == "function" or s.kind == "test" or s.kind == "use" or s.kind == "comment":
+                continue
+            define sub_res: StmtResult as transpile_stmt(s, symbols, records, functions, 1)
+            if length of string sub_res.error > 0:
+                return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
+            set symbols to sub_res.new_symbols
+            for each l in sub_res.lines:
+                append l to out_lines
 
-    # Top-level statements
-    for each s in root.children:
-        if s.kind == "record" or s.kind == "function" or s.kind == "test" or s.kind == "use":
-            continue
-        define sub_res: StmtResult as transpile_stmt(s, symbols, records, functions, 1)
-        if length of string sub_res.error > 0:
-            return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
-        set symbols to sub_res.new_symbols
-        for each l in sub_res.lines:
-            append l to out_lines
-
-    append "    return 0;" to out_lines
-    append "}" to out_lines
-    append "" to out_lines
+        append "    return 0;" to out_lines
+        append "}" to out_lines
+        append "" to out_lines
 
     define full_src: String as join_lines(out_lines)
     return TranspileResult(c_source=full_src, used_modules=used_modules, error="", error_line=0)

@@ -982,6 +982,19 @@ function get_c_file_container_helpers() -> List<String>:
     append "    }" to lines
     append "    return res;" to lines
     append "}" to lines
+    append "static inline meme_opt_String _meme_read_file_string_opt(const char* path) {" to lines
+    append "    const char* rp = _meme_resolve_path(path);" to lines
+    append "    struct stat st;" to lines
+    append "    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return (meme_opt_String){0};" to lines
+    append "    FILE* f = fopen(rp, \"rb\");" to lines
+    append "    if (!f) return (meme_opt_String){0};" to lines
+    append "    size_t sz = (size_t)st.st_size;" to lines
+    append "    char* buf = (char*)malloc(sz + 1);" to lines
+    append "    size_t n = fread(buf, 1, sz, f);" to lines
+    append "    fclose(f);" to lines
+    append "    buf[n] = '\\0';" to lines
+    append "    return (meme_opt_String){ .present = true, .value = buf };" to lines
+    append "}" to lines
     append "static inline meme_list_String _meme_read_file_lines(const char* path) {" to lines
     append "    const char* raw = _meme_read_file_string(path);" to lines
     append "    meme_list_String res = _meme_list_String_new();" to lines
