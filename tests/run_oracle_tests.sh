@@ -78,6 +78,27 @@ run_oracle_case() {
     passed=$((passed + 1))
 }
 
+run_negative_check_case() {
+    local name="$1"
+    local source_file="$2"
+
+    echo -n "Running negative check test: $name ... "
+    set +e
+    "$TRANSPILER_BIN" check "$source_file" > "$TMP_DIR/neg_chk.out" 2> "$TMP_DIR/neg_chk.err"
+    local chk_code=$?
+    set -e
+
+    if [ "$chk_code" -ne 1 ]; then
+        echo "FAILED (expected exit 1, got $chk_code)"
+        cat "$TMP_DIR/neg_chk.out" "$TMP_DIR/neg_chk.err"
+        failed=$((failed + 1))
+        return 1
+    fi
+
+    echo "PASS"
+    passed=$((passed + 1))
+}
+
 echo "=== MEMELANG C-TRANSPILER ORACLE ACCEPTANCE SUITE ==="
 
 # 1. Hello World
@@ -108,6 +129,18 @@ run_oracle_case "527_json_records" "/mnt/ssd/projects/meme/examples/advanced/527
 
 # 9. Parent-relative use
 run_oracle_case "parent_relative_probe" "$REPO_DIR/tests/fixtures/parent_relative/nested/probe.meme"
+
+# 10. Batch C1 oracle & negative static-check cases
+run_oracle_case "batch_c1_strings" "$REPO_DIR/tests/fixtures/batch_c1_strings.meme"
+run_oracle_case "batch_c1_numbers" "$REPO_DIR/tests/fixtures/batch_c1_numbers.meme"
+run_oracle_case "batch_c1_compositions" "$REPO_DIR/tests/fixtures/batch_c1_compositions.meme"
+run_oracle_case "batch_c1_oob_neg" "$REPO_DIR/tests/fixtures/batch_c1_oob_neg.meme"
+run_oracle_case "batch_c1_oob_hi" "$REPO_DIR/tests/fixtures/batch_c1_oob_hi.meme"
+run_oracle_case "batch_c1_parse_int_err" "$REPO_DIR/tests/fixtures/batch_c1_parse_int_err.meme"
+run_negative_check_case "batch_c1_opaque" "$REPO_DIR/tests/fixtures/batch_c1_opaque.meme"
+run_negative_check_case "batch_c1_record_opaque" "$REPO_DIR/tests/fixtures/batch_c1_record_opaque.meme"
+run_negative_check_case "batch_c1_list_contains" "$REPO_DIR/tests/fixtures/batch_c1_list_contains.meme"
+run_negative_check_case "batch_c1_or_else_non_opt" "$REPO_DIR/tests/fixtures/batch_c1_or_else_non_opt.meme"
 
 echo ""
 echo "=== Summary ==="

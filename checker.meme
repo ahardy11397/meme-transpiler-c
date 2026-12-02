@@ -512,6 +512,75 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if t != "String" and t != "unknown":
                     append TypeError(line=expr.line, message="trim requires String operand, got " + t) to errs
             return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "upper" or expr.value == "lower":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "String" and t != "unknown":
+                    append TypeError(line=expr.line, message=expr.value + " requires String operand, got " + t) to errs
+            return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "replace":
+            define errs: List<TypeError> as empty List<TypeError>
+            if length of expr.children >= 3:
+                define t_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+                define o_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+                define n_res: InferResult as infer_expr(expr.children[2], symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                for each e in o_res.errors:
+                    append e to errs
+                for each e in n_res.errors:
+                    append e to errs
+                if t_res.inferred_type != "String" and t_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="replace target must be String, got " + t_res.inferred_type) to errs
+                if o_res.inferred_type != "String" and o_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="replace old must be String, got " + o_res.inferred_type) to errs
+                if n_res.inferred_type != "String" and n_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="replace new must be String, got " + n_res.inferred_type) to errs
+            return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "number_of":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "String" and t != "unknown":
+                    append TypeError(line=expr.line, message="number of requires String operand, got " + t) to errs
+            return InferResult(inferred_type="Int", errors=errs)
+        if expr.value == "character_of":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "Int" and t != "unknown":
+                    append TypeError(line=expr.line, message="character of requires Int operand, got " + t) to errs
+            return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "parse_int":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "String" and t != "unknown":
+                    append TypeError(line=expr.line, message="integer value of requires String operand, got " + t) to errs
+            return InferResult(inferred_type="Int", errors=errs)
+        if expr.value == "float_of":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                define t: String as t_res.inferred_type
+                if t != "Int" and t != "unknown":
+                    append TypeError(line=expr.line, message="float of requires Int operand, got " + t) to errs
+            return InferResult(inferred_type="Float", errors=errs)
         if expr.value == "split":
             define errs: List<TypeError> as empty List<TypeError>
             if length of expr.children >= 2:
@@ -639,6 +708,10 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 append TypeError(line=expr.line, message="logical " + op + " requires Bool operands, got " + left_t + " and " + right_t) to errs
             return InferResult(inferred_type="Bool", errors=errs)
         if op == "or else":
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "parse_int":
+                if right_t != "Int" and right_t != "unknown":
+                    append TypeError(line=expr.line, message="integer value of or else default must be Int, got " + right_t) to errs
+                return InferResult(inferred_type="Int", errors=errs)
             if left_t starts with "Optional<":
                 if right_t == "nothing" or right_t == "Optional<Void>":
                     return InferResult(inferred_type=left_t, errors=errs)
@@ -646,8 +719,12 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if not types_compatible(opt_inner, right_t) and right_t != "unknown" and opt_inner != "unknown":
                     append TypeError(line=expr.line, message="or else default expression type " + right_t + " does not match Optional payload type " + opt_inner) to errs
                 return InferResult(inferred_type=opt_inner, errors=errs)
-            else if types_compatible(left_t, right_t) or types_compatible(right_t, left_t):
+            if expr.children[0].kind == "value_of":
+                if not types_compatible(left_t, right_t) and left_t != "unknown" and right_t != "unknown":
+                    append TypeError(line=expr.line, message="or else default expression type " + right_t + " does not match Optional payload type " + left_t) to errs
                 return InferResult(inferred_type=left_t, errors=errs)
+            else if left_t == "unknown":
+                return InferResult(inferred_type=right_t, errors=errs)
             else:
                 append TypeError(line=expr.line, message="or else requires Optional operand, got " + left_t) to errs
                 return InferResult(inferred_type=right_t, errors=errs)
@@ -662,7 +739,7 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if right_t != "String" and right_t != "unknown":
                     append TypeError(line=expr.line, message="String contains requires String operand, got " + right_t) to errs
                 return InferResult(inferred_type="Bool", errors=errs)
-            if left_t starts with "List<" or left_t starts with "Set<":
+            if left_t starts with "Set<":
                 define elem: String as element_type_of(left_t)
                 if not types_compatible(elem, right_t) and right_t != "unknown" and elem != "unknown":
                     append TypeError(line=expr.line, message="collection contains expected " + elem + ", got " + right_t) to errs
@@ -673,12 +750,14 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     append TypeError(line=expr.line, message="map contains expected " + k_t + ", got " + right_t) to errs
                 return InferResult(inferred_type="Bool", errors=errs)
             if left_t != "unknown":
-                append TypeError(line=expr.line, message="contains requires String or collection, got " + left_t) to errs
+                append TypeError(line=expr.line, message="contains requires String, Set, or Map, got " + left_t) to errs
             return InferResult(inferred_type="Bool", errors=errs)
         return InferResult(inferred_type="unknown", errors=errs)
 
     if ekind == "opaque":
-        return ok_infer("unknown")
+        define opq_errs: List<TypeError> as empty List<TypeError>
+        append TypeError(line=expr.line, message="unrecognized expression: " + expr.value) to opq_errs
+        return InferResult(inferred_type="unknown", errors=opq_errs)
 
     return ok_infer("unknown")
 
@@ -829,6 +908,24 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     append TypeError(line=stmt.line, message="compound add requires " + tgt_t + ", got " + val_t) to errs
             else:
                 append TypeError(line=stmt.line, message="add target must be List, Set, or numeric, got " + tgt_t) to errs
+
+    else if skind == "subtract" or skind == "multiply" or skind == "divide":
+        define target_str: String as trim stmt.value
+        define val_t: String as "unknown"
+        if stmt.child is not nothing:
+            define ca_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in ca_res.errors:
+                append e to errs
+            set val_t to ca_res.inferred_type
+        define v_opt: Optional<String> as lookup_symbol(symbols, target_str)
+        if v_opt is nothing:
+            append TypeError(line=stmt.line, message="unknown name " + target_str) to errs
+        else:
+            define tgt_t: String as value of v_opt
+            if not is_numeric(tgt_t):
+                append TypeError(line=stmt.line, message="compound " + skind + " requires numeric variable, got " + tgt_t) to errs
+            else if not types_compatible(tgt_t, val_t) and val_t != "unknown":
+                append TypeError(line=stmt.line, message="compound " + skind + " requires " + tgt_t + ", got " + val_t) to errs
 
     else if skind == "remove":
         define raw_target: String as stmt.value
@@ -1038,6 +1135,15 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
         for each s in stmt.children:
             define sub_res: CheckStmtResult as check_stmt(s, test_symbols, records, functions, current_depth + 1, enclosing_ret, in_loop)
             set test_symbols to sub_res.new_symbols
+            for each e in sub_res.errors:
+                append e to errs
+
+    else if skind == "opaque":
+        append TypeError(line=stmt.line, message="unrecognized statement: " + stmt.value) to errs
+        define opq_symbols: List<VarSymbol> as symbols
+        for each s in stmt.children:
+            define sub_res: CheckStmtResult as check_stmt(s, opq_symbols, records, functions, current_depth + 1, enclosing_ret, in_loop)
+            set opq_symbols to sub_res.new_symbols
             for each e in sub_res.errors:
                 append e to errs
 
@@ -1273,6 +1379,8 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
                         if not is_valid_type(ftype, records, rec_name):
                             append TypeError(line=f_node.line, message="unknown field type " + ftype + " in record " + rec_name) to all_errors
                         append FieldDef(name=fname, field_type=ftype) to field_defs
+                    else if f_node.kind == "opaque":
+                        append TypeError(line=f_node.line, message="unrecognized record field: " + f_node.value) to all_errors
                 append RecordDef(name=rec_name, fields=field_defs) to records
 
         else if stmt.kind == "function":
@@ -1316,7 +1424,7 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
     # Pass 2: Check all statements
     define current_symbols: List<VarSymbol> as empty List<VarSymbol>
     for each stmt in root.children:
-        if stmt.kind == "comment" or stmt.kind == "opaque":
+        if stmt.kind == "comment":
             continue
         set checked_count to checked_count + 1
         define stmt_res: CheckStmtResult as check_stmt(stmt, current_symbols, records, functions, 0, "", false)

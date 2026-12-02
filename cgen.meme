@@ -1276,7 +1276,8 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
         define tt: String as tgt_res.inferred_type
         if tt starts with "List<":
             define elem_t: String as element_type_of(tt)
-            return ExprResult(code=tgt_res.code + ".data[" + idx_res.code + "]", inferred_type=elem_t, error="", error_line=0)
+            define m_el: String as mangle_type(elem_t)
+            return ExprResult(code="_meme_list_" + m_el + "_get(" + tgt_res.code + ", " + idx_res.code + ")", inferred_type=elem_t, error="", error_line=0)
         if tt starts with "Map<":
             define kt: String as map_key_type_of(tt)
             define vt: String as map_val_type_of(tt)
@@ -1394,6 +1395,11 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 return ExprResult(code="_meme_int_mod(" + l_res.code + ", " + r_res.code + ")", inferred_type="Int", error="", error_line=0)
             return ExprResult(code="fmod(" + l_res.code + ", " + r_res.code + ")", inferred_type="Float", error="", error_line=0)
         if op == "or else":
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "parse_int" and expr.children[0].child is not nothing:
+                define s_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
+                if length of string s_res.error > 0:
+                    return s_res
+                return ExprResult(code="__extension__ ({ int64_t _val; _meme_try_parse_int(" + s_res.code + ", &_val) ? _val : (" + r_res.code + "); })", inferred_type="Int", error="", error_line=0)
             if r_res.code == "{0}" or expr.children[1].kind == "nothing" or rt == "nothing" or rt == "Optional<Void>" or rt == "Optional<unknown>":
                 return ExprResult(code=l_res.code, inferred_type=lt, error="", error_line=0)
             define or_left: String as l_res.code
@@ -1428,9 +1434,6 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 define m_k: String as mangle_type(map_key_type_of(lt))
                 define m_v: String as mangle_type(map_val_type_of(lt))
                 return ExprResult(code="_meme_map_" + m_k + "_" + m_v + "_has_key(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
-            if lt starts with "List<":
-                define m_el: String as mangle_type(element_type_of(lt))
-                return ExprResult(code="_meme_list_" + m_el + "_contains(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
             if lt == "String":
                 return ExprResult(code="_meme_str_contains(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
             return ExprResult(code="false", inferred_type="Bool", error="unsupported contains on " + lt, error_line=expr.line)
@@ -1556,6 +1559,61 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string t_res.error > 0:
                 return t_res
             return ExprResult(code="_meme_trim(" + t_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "upper":
+            if expr.child is nothing:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_str_upper(" + t_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "lower":
+            if expr.child is nothing:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_str_lower(" + t_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "replace":
+            if length of expr.children < 3:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(expr.children[0], symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            define o_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
+            if length of string o_res.error > 0:
+                return o_res
+            define n_res: ExprResult as transpile_expr(expr.children[2], symbols, records, functions)
+            if length of string n_res.error > 0:
+                return n_res
+            return ExprResult(code="_meme_str_replace(" + t_res.code + ", " + o_res.code + ", " + n_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "number_of":
+            if expr.child is nothing:
+                return ExprResult(code="0LL", inferred_type="Int", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_number_of(" + t_res.code + ")", inferred_type="Int", error="", error_line=0)
+        if bname == "character_of":
+            if expr.child is nothing:
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_character_of(" + t_res.code + ")", inferred_type="String", error="", error_line=0)
+        if bname == "parse_int":
+            if expr.child is nothing:
+                return ExprResult(code="0LL", inferred_type="Int", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_parse_int(" + t_res.code + ")", inferred_type="Int", error="", error_line=0)
+        if bname == "float_of":
+            if expr.child is nothing:
+                return ExprResult(code="0.0", inferred_type="Float", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="((double)(" + t_res.code + "))", inferred_type="Float", error="", error_line=0)
         if bname == "split":
             if length of expr.children < 2:
                 return ExprResult(code="_meme_list_String_new()", inferred_type="List<String>", error="", error_line=0)
@@ -1879,6 +1937,22 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             append pad + "_meme_list_" + mel + "_append(&" + c_ident(tgt) + ", " + val_code + ");" to out_lines
         else:
             append pad + c_ident(tgt) + " += " + val_code + ";" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "subtract" or skind == "multiply" or skind == "divide":
+        define tgt: String as trim stmt.value
+        define val_code: String as "0"
+        if stmt.child is not nothing:
+            define e_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+            if length of string e_res.error > 0:
+                return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=e_res.error, error_line=e_res.error_line)
+            set val_code to e_res.code
+        define op_sym: String as "-"
+        if skind == "multiply":
+            set op_sym to "*"
+        else if skind == "divide":
+            set op_sym to "/"
+        append pad + c_ident(tgt) + " " + op_sym + "= " + val_code + ";" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "remove":

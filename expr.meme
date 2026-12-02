@@ -7,6 +7,12 @@ record ParseExprResult:
     next_pos: Int
     has_error: Bool
 
+record UnaryPrefixStep:
+    matched: Bool
+    kind: String
+    val: String
+    next_pos: Int
+
 function tokens_to_string(tokens: List<Token>, start_pos: Int, end_pos: Int) -> String:
     define res: String as ""
     for i from start_pos to end_pos - 1:
@@ -28,6 +34,153 @@ function type_tokens_to_string(tokens: List<Token>, start_pos: Int, end_pos: Int
                 set res to res + " "
         set res to res + val
     return res
+
+function is_unary_case_operand_next(tok: Token) -> Bool:
+    if tok.kind == "string" or tok.kind == "int" or tok.kind == "float":
+        return true
+    define v: String as tok.value
+    if v == ")" or v == "]" or v == "," or v == "." or v == "[" or v == ":":
+        return false
+    if v == "+" or v == "-" or v == "*" or v == "/" or v == "%":
+        return false
+    if v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">=":
+        return false
+    if v == "and" or v == "or" or v == "is" or v == "contains" or v == "starts" or v == "ends" or v == "starts_with" or v == "ends_with":
+        return false
+    if v == "to" or v == "as" or v == "from" or v == "in" or v == "with" or v == "by" or v == "on":
+        return false
+    return true
+
+function try_consume_unary_prefix(tokens: List<Token>, cur_pos: Int, end_pos: Int) -> UnaryPrefixStep:
+    define u_tok: Token as tokens[cur_pos]
+    if u_tok.value == "-" or u_tok.value == "not":
+        return UnaryPrefixStep(matched=true, kind="unary_op", val=u_tok.value, next_pos=cur_pos + 1)
+    if u_tok.value == "optional":
+        return UnaryPrefixStep(matched=true, kind="optional", val="", next_pos=cur_pos + 1)
+    if u_tok.value == "value" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
+        return UnaryPrefixStep(matched=true, kind="value_of", val="", next_pos=cur_pos + 2)
+    if u_tok.value == "text" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
+        return UnaryPrefixStep(matched=true, kind="text_of", val="", next_pos=cur_pos + 2)
+    if u_tok.value == "is" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "digit" or tokens[cur_pos + 1].value == "letter" or tokens[cur_pos + 1].value == "upper" or tokens[cur_pos + 1].value == "lower"):
+        return UnaryPrefixStep(matched=true, kind="is_" + tokens[cur_pos + 1].value, val="", next_pos=cur_pos + 2)
+    if u_tok.value == "length" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
+        if cur_pos + 2 < end_pos and tokens[cur_pos + 2].value == "string":
+            return UnaryPrefixStep(matched=true, kind="builtin", val="length", next_pos=cur_pos + 3)
+        return UnaryPrefixStep(matched=true, kind="builtin", val="length", next_pos=cur_pos + 2)
+    if u_tok.value == "argument" and (cur_pos + 1 >= end_pos or tokens[cur_pos + 1].value != "count"):
+        return UnaryPrefixStep(matched=true, kind="builtin", val="argument", next_pos=cur_pos + 1)
+    if u_tok.value == "sha256" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
+        return UnaryPrefixStep(matched=true, kind="builtin", val="sha256", next_pos=cur_pos + 2)
+    if u_tok.value == "read" and cur_pos + 3 < end_pos and tokens[cur_pos + 1].value == "string" and tokens[cur_pos + 2].value == "from" and tokens[cur_pos + 3].value == "file":
+        return UnaryPrefixStep(matched=true, kind="builtin", val="read_file", next_pos=cur_pos + 4)
+    if u_tok.value == "file" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "exists":
+        return UnaryPrefixStep(matched=true, kind="builtin", val="file_exists", next_pos=cur_pos + 2)
+    if u_tok.value == "trim":
+        return UnaryPrefixStep(matched=true, kind="builtin", val="trim", next_pos=cur_pos + 1)
+    if (u_tok.value == "upper" or u_tok.value == "uppercase") and cur_pos + 1 < end_pos and is_unary_case_operand_next(tokens[cur_pos + 1]):
+        if tokens[cur_pos + 1].value == "of":
+            return UnaryPrefixStep(matched=true, kind="builtin", val="upper", next_pos=cur_pos + 2)
+        return UnaryPrefixStep(matched=true, kind="builtin", val="upper", next_pos=cur_pos + 1)
+    if (u_tok.value == "lower" or u_tok.value == "lowercase") and cur_pos + 1 < end_pos and is_unary_case_operand_next(tokens[cur_pos + 1]):
+        if tokens[cur_pos + 1].value == "of":
+            return UnaryPrefixStep(matched=true, kind="builtin", val="lower", next_pos=cur_pos + 2)
+        return UnaryPrefixStep(matched=true, kind="builtin", val="lower", next_pos=cur_pos + 1)
+    if u_tok.value == "number" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "of" or tokens[cur_pos + 1].value == "from"):
+        return UnaryPrefixStep(matched=true, kind="builtin", val="number_of", next_pos=cur_pos + 2)
+    if (u_tok.value == "character" or u_tok.value == "char") and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "of" or tokens[cur_pos + 1].value == "from"):
+        return UnaryPrefixStep(matched=true, kind="builtin", val="character_of", next_pos=cur_pos + 2)
+    if u_tok.value == "float" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "of" or tokens[cur_pos + 1].value == "from"):
+        return UnaryPrefixStep(matched=true, kind="builtin", val="float_of", next_pos=cur_pos + 2)
+    return UnaryPrefixStep(matched=false, kind="", val="", next_pos=cur_pos)
+
+function scan_expr_tail_end(tokens: List<Token>, start_pos: Int, end_pos: Int, paren_map: List<Int>, base_pos: Int, stop_arith: Bool) -> Int:
+    define scan_k: Int as start_pos
+    while scan_k < end_pos:
+        define k_off: Int as scan_k - base_pos
+        if k_off >= 0 and k_off < length of paren_map and paren_map[k_off] != -1:
+            set scan_k to paren_map[k_off] + 1
+        else:
+            if tokens[scan_k].kind != "string":
+                define kv: String as tokens[scan_k].value
+                if kv == "==" or kv == "!=" or kv == "<" or kv == ">" or kv == "<=" or kv == ">=" or kv == "contains" or kv == "is" or kv == "and" or kv == "starts_with" or kv == "ends_with":
+                    return scan_k
+                if kv == "or":
+                    if scan_k + 1 >= end_pos or tokens[scan_k + 1].value != "else":
+                        return scan_k
+                if kv == "starts" and scan_k + 1 < end_pos and tokens[scan_k + 1].value == "with":
+                    return scan_k
+                if kv == "ends" and scan_k + 1 < end_pos and tokens[scan_k + 1].value == "with":
+                    return scan_k
+                if stop_arith and scan_k > start_pos and (kv == "+" or kv == "-" or kv == "*" or kv == "/" or kv == "%"):
+                    return scan_k
+            set scan_k to scan_k + 1
+    return end_pos
+
+function parse_parse_int_expr(tokens: List<Token>, cur_pos: Int, end_pos: Int, paren_map: List<Int>, base_pos: Int) -> ParseExprResult:
+    define tok: Token as tokens[cur_pos]
+    define after_kw: Int as cur_pos + 2
+    if cur_pos + 2 < end_pos and tokens[cur_pos + 1].value == "value" and tokens[cur_pos + 2].value == "of":
+        set after_kw to cur_pos + 3
+    define tgt_res: ParseExprResult as parse_postfix_operand(tokens, after_kw, end_pos, paren_map, base_pos)
+    define pi_node: Node as make_wrapper("builtin", "parse_int", tok.line, tgt_res.node)
+    define nxt: Int as tgt_res.next_pos
+    if nxt + 1 < end_pos and tokens[nxt].value == "or" and tokens[nxt + 1].value == "else":
+        define d_start: Int as nxt + 2
+        define d_end: Int as scan_expr_tail_end(tokens, d_start, end_pos, paren_map, base_pos, false)
+        define d_res: ParseExprResult as parse_expr(tokens, d_start, d_end)
+        define ch_list: List<Node> as empty List<Node>
+        append pi_node to ch_list
+        append d_res.node to ch_list
+        define or_node: Node as make_block("binary_op", "or else", tokens[nxt].line, ch_list)
+        return ParseExprResult(node=or_node, next_pos=d_end, has_error=false)
+    return ParseExprResult(node=pi_node, next_pos=nxt, has_error=false)
+
+function parse_replace_expr(tokens: List<Token>, cur_pos: Int, end_pos: Int, paren_map: List<Int>, base_pos: Int) -> ParseExprResult:
+    define tok: Token as tokens[cur_pos]
+    define sep1_pos: Int as -1
+    define sep1_val: String as ""
+    define scan_i: Int as cur_pos + 1
+    while scan_i < end_pos:
+        define scan_off: Int as scan_i - base_pos
+        if scan_off >= 0 and scan_off < length of paren_map and paren_map[scan_off] != -1:
+            set scan_i to paren_map[scan_off] + 1
+        else:
+            if tokens[scan_i].kind != "string" and (tokens[scan_i].value == "with" or tokens[scan_i].value == "in"):
+                set sep1_pos to scan_i
+                set sep1_val to tokens[scan_i].value
+                break
+            set scan_i to scan_i + 1
+    define sep2_pos: Int as -1
+    if sep1_pos != -1:
+        define want_sep2: String as "in"
+        if sep1_val == "in":
+            set want_sep2 to "with"
+        define scan_j: Int as sep1_pos + 1
+        while scan_j < end_pos:
+            define scan_joff: Int as scan_j - base_pos
+            if scan_joff >= 0 and scan_joff < length of paren_map and paren_map[scan_joff] != -1:
+                set scan_j to paren_map[scan_joff] + 1
+            else:
+                if tokens[scan_j].kind != "string" and tokens[scan_j].value == want_sep2:
+                    set sep2_pos to scan_j
+                    break
+                set scan_j to scan_j + 1
+    if sep1_pos != -1 and sep2_pos != -1:
+        define tail_end: Int as scan_expr_tail_end(tokens, sep2_pos + 1, end_pos, paren_map, base_pos, true)
+        define p1_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, sep1_pos)
+        define p2_res: ParseExprResult as parse_expr(tokens, sep1_pos + 1, sep2_pos)
+        define p3_res: ParseExprResult as parse_expr(tokens, sep2_pos + 1, tail_end)
+        define ch_list: List<Node> as empty List<Node>
+        if sep1_val == "with":
+            append p3_res.node to ch_list
+            append p1_res.node to ch_list
+            append p2_res.node to ch_list
+        else:
+            append p2_res.node to ch_list
+            append p1_res.node to ch_list
+            append p3_res.node to ch_list
+        return ParseExprResult(node=make_block("builtin", "replace", tok.line, ch_list), next_pos=tail_end, has_error=false)
+    return ParseExprResult(node=make_leaf("identifier", tok.value, tok.line), next_pos=cur_pos + 1, has_error=false)
 
 function find_matching_paren(tokens: List<Token>, open_pos: Int, end_pos: Int) -> Int:
     define depth: Int as 0
@@ -142,31 +295,12 @@ function parse_postfix_operand(tokens: List<Token>, start_pos: Int, end_pos: Int
 
     while cur_pos < end_pos:
         define u_tok: Token as tokens[cur_pos]
-        if u_tok.value == "-" or u_tok.value == "not":
-            append "unary_op" to unary_kinds
-            append u_tok.value to unary_vals
+        define u_step: UnaryPrefixStep as try_consume_unary_prefix(tokens, cur_pos, end_pos)
+        if u_step.matched:
+            append u_step.kind to unary_kinds
+            append u_step.val to unary_vals
             append u_tok.line to unary_lines
-            set cur_pos to cur_pos + 1
-        else if u_tok.value == "optional":
-            append "optional" to unary_kinds
-            append "" to unary_vals
-            append u_tok.line to unary_lines
-            set cur_pos to cur_pos + 1
-        else if u_tok.value == "value" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-            append "value_of" to unary_kinds
-            append "" to unary_vals
-            append u_tok.line to unary_lines
-            set cur_pos to cur_pos + 2
-        else if u_tok.value == "text" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-            append "text_of" to unary_kinds
-            append "" to unary_vals
-            append u_tok.line to unary_lines
-            set cur_pos to cur_pos + 2
-        else if u_tok.value == "is" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "digit" or tokens[cur_pos + 1].value == "letter" or tokens[cur_pos + 1].value == "upper" or tokens[cur_pos + 1].value == "lower"):
-            append ("is_" + tokens[cur_pos + 1].value) to unary_kinds
-            append "" to unary_vals
-            append u_tok.line to unary_lines
-            set cur_pos to cur_pos + 2
+            set cur_pos to u_step.next_pos
         else:
             break
 
@@ -211,6 +345,14 @@ function parse_postfix_operand(tokens: List<Token>, start_pos: Int, end_pos: Int
         define emp_res: ParseExprResult as parse_empty_collection(tokens, cur_pos, end_pos)
         set prim_node to emp_res.node
         set cur_pos to emp_res.next_pos
+    else if tok.value == "integer" and ((cur_pos + 2 < end_pos and tokens[cur_pos + 1].value == "value" and tokens[cur_pos + 2].value == "of") or (cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of")):
+        define pi_res: ParseExprResult as parse_parse_int_expr(tokens, cur_pos, end_pos, paren_map, base_pos)
+        set prim_node to pi_res.node
+        set cur_pos to pi_res.next_pos
+    else if tok.value == "replace" and cur_pos + 1 < end_pos:
+        define rep_res: ParseExprResult as parse_replace_expr(tokens, cur_pos, end_pos, paren_map, base_pos)
+        set prim_node to rep_res.node
+        set cur_pos to rep_res.next_pos
     else if tok.kind == "identifier" or tok.value == "true" or tok.value == "false" or tok.value == "value" or tok.value == "the":
         set prim_node to make_leaf("identifier", tok.value, tok.line)
         set cur_pos to cur_pos + 1
@@ -323,64 +465,12 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
 
             while cur_pos < end_pos:
                 define u_tok: Token as tokens[cur_pos]
-                if u_tok.value == "-" or u_tok.value == "not":
-                    append "unary_op" to unary_kinds
-                    append u_tok.value to unary_vals
+                define u_step: UnaryPrefixStep as try_consume_unary_prefix(tokens, cur_pos, end_pos)
+                if u_step.matched:
+                    append u_step.kind to unary_kinds
+                    append u_step.val to unary_vals
                     append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 1
-                else if u_tok.value == "optional":
-                    append "optional" to unary_kinds
-                    append "" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 1
-                else if u_tok.value == "value" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-                    append "value_of" to unary_kinds
-                    append "" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 2
-                else if u_tok.value == "text" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-                    append "text_of" to unary_kinds
-                    append "" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 2
-                else if u_tok.value == "is" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "digit" or tokens[cur_pos + 1].value == "letter" or tokens[cur_pos + 1].value == "upper" or tokens[cur_pos + 1].value == "lower"):
-                    append ("is_" + tokens[cur_pos + 1].value) to unary_kinds
-                    append "" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 2
-                else if u_tok.value == "length" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-                    append "builtin" to unary_kinds
-                    append "length" to unary_vals
-                    append u_tok.line to unary_lines
-                    if cur_pos + 2 < end_pos and tokens[cur_pos + 2].value == "string":
-                        set cur_pos to cur_pos + 3
-                    else:
-                        set cur_pos to cur_pos + 2
-                else if u_tok.value == "argument" and (cur_pos + 1 >= end_pos or tokens[cur_pos + 1].value != "count"):
-                    append "builtin" to unary_kinds
-                    append "argument" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 1
-                else if u_tok.value == "sha256" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-                    append "builtin" to unary_kinds
-                    append "sha256" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 2
-                else if u_tok.value == "read" and cur_pos + 3 < end_pos and tokens[cur_pos + 1].value == "string" and tokens[cur_pos + 2].value == "from" and tokens[cur_pos + 3].value == "file":
-                    append "builtin" to unary_kinds
-                    append "read_file" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 4
-                else if u_tok.value == "file" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "exists":
-                    append "builtin" to unary_kinds
-                    append "file_exists" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 2
-                else if u_tok.value == "trim":
-                    append "builtin" to unary_kinds
-                    append "trim" to unary_vals
-                    append u_tok.line to unary_lines
-                    set cur_pos to cur_pos + 1
+                    set cur_pos to u_step.next_pos
                 else:
                     break
 
@@ -671,6 +761,14 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     append d_res.node to ch_list
                     set prim_node to make_block("builtin", "format_decimals", tok.line, ch_list)
                     set cur_pos to dec_pos + 1
+            else if tok.value == "integer" and ((cur_pos + 2 < end_pos and tokens[cur_pos + 1].value == "value" and tokens[cur_pos + 2].value == "of") or (cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of")):
+                define pi_res: ParseExprResult as parse_parse_int_expr(tokens, cur_pos, end_pos, paren_map, pos)
+                set prim_node to pi_res.node
+                set cur_pos to pi_res.next_pos
+            else if tok.value == "replace" and cur_pos + 1 < end_pos:
+                define rep_res: ParseExprResult as parse_replace_expr(tokens, cur_pos, end_pos, paren_map, pos)
+                set prim_node to rep_res.node
+                set cur_pos to rep_res.next_pos
             else if tok.kind == "identifier" or tok.value == "true" or tok.value == "false" or tok.value == "value" or tok.value == "the":
                 set prim_node to make_leaf("identifier", tok.value, tok.line)
                 set cur_pos to cur_pos + 1
