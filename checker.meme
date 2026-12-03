@@ -1,5 +1,7 @@
 # checker.meme - Core static type-checker for Memelang
 use ast
+use lexer
+use expr
 use stmt
 
 record TypeError:
@@ -227,6 +229,10 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
     if ekind == "empty":
         return ok_infer("List<unknown>")
     if ekind == "empty_collection":
+        if not (expr.value starts with "List<" or expr.value starts with "Set<" or expr.value starts with "Map<"):
+            return err_infer("unknown", expr.line, "invalid empty collection type: " + expr.value)
+        if not is_valid_type(expr.value, records, ""):
+            return err_infer("unknown", expr.line, "unknown or invalid collection type: " + expr.value)
         return ok_infer(expr.value)
 
     if ekind == "identifier":
@@ -634,19 +640,31 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             return ok_infer("Bool")
         if expr.value starts with "read_json_record:":
             define rj_len: Int as length of string expr.value
-            define rj_name: String as slice expr.value from 18 to rj_len
+            define rj_name: String as ""
+            if rj_len > 18:
+                set rj_name to slice expr.value from 18 to rj_len
+            if not is_valid_identifier(rj_name) or not has_record(records, rj_name):
+                return err_infer("unknown", expr.line, "unknown or invalid record type in read json record: " + rj_name)
             if length of expr.children > 1 and expr.children[1].value == "nothing":
                 return ok_infer("Optional<" + rj_name + ">")
             return ok_infer(rj_name)
         if expr.value starts with "read_json_records:":
             define rjs_len: Int as length of string expr.value
-            define rjs_name: String as slice expr.value from 19 to rjs_len
+            define rjs_name: String as ""
+            if rjs_len > 19:
+                set rjs_name to slice expr.value from 19 to rjs_len
+            if not is_valid_identifier(rjs_name) or not has_record(records, rjs_name):
+                return err_infer("unknown", expr.line, "unknown or invalid record type in read json records: " + rjs_name)
             if length of expr.children > 1 and expr.children[1].value == "nothing":
                 return ok_infer("Optional<List<" + rjs_name + ">>")
             return ok_infer("List<" + rjs_name + ">")
         if expr.value starts with "read_json_file: ":
             define fj_len: Int as length of string expr.value
-            define fj_t: String as slice expr.value from 16 to fj_len
+            define fj_t: String as ""
+            if fj_len > 16:
+                set fj_t to slice expr.value from 16 to fj_len
+            if fj_t != "List<Int>" and fj_t != "List<Float>" and fj_t != "List<String>" and fj_t != "List<Bool>":
+                return err_infer("unknown", expr.line, "invalid read json file list type: " + fj_t)
             if length of expr.children > 1 and expr.children[1].value == "nothing":
                 return ok_infer("Optional<" + fj_t + ">")
             return ok_infer(fj_t)
@@ -803,6 +821,8 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
             set var_name to trim name_val
         if is_declared_in_current_scope(symbols, var_name, current_depth):
             append TypeError(line=stmt.line, message="variable " + var_name + " is already declared in this scope") to errs
+        if not is_valid_identifier(var_name):
+            append TypeError(line=stmt.line, message="invalid variable identifier: " + var_name) to errs
         if length of string annotated_type > 0:
             if not is_valid_type(annotated_type, records, ""):
                 append TypeError(line=stmt.line, message="unknown type " + annotated_type) to errs
@@ -852,21 +872,41 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
                             append TypeError(line=stmt.line, message="cannot assign " + val_t + " to field " + field_name + " of type " + ft) to errs
         else if bracket_pos != -1:
             define base_name: String as trim (slice target_str from 0 to bracket_pos)
-            define b_opt: Optional<String> as lookup_symbol(symbols, base_name)
-            if b_opt is nothing:
-                append TypeError(line=stmt.line, message="assignment to undeclared variable " + base_name) to errs
+            define close_b: Int as index of "]" in target_str
+            define tail_str: String as ""
+            if close_b != -1 and close_b + 1 < length of string target_str:
+                set tail_str to trim (slice target_str from close_b + 1 to length of string target_str)
+            if close_b == -1 or close_b <= bracket_pos + 1 or length of string tail_str > 0:
+                append TypeError(line=stmt.line, message="invalid indexed assignment target: " + target_str) to errs
             else:
-                define base_t: String as value of b_opt
-                if base_t starts with "List<":
-                    define elem_t: String as element_type_of(base_t)
-                    if not types_compatible(elem_t, val_t) and val_t != "unknown":
-                        append TypeError(line=stmt.line, message="cannot assign " + val_t + " to element of " + base_t) to errs
-                else if base_t starts with "Map<":
-                    define map_v: String as map_val_type_of(base_t)
-                    if not types_compatible(map_v, val_t) and val_t != "unknown":
-                        append TypeError(line=stmt.line, message="cannot assign " + val_t + " to map value of type " + map_v) to errs
+                define idx_str: String as trim (slice target_str from bracket_pos + 1 to close_b)
+                define idx_toks: List<Token> as tokenize(idx_str)
+                define idx_expr_res: ParseExprResult as parse_expr(idx_toks, 0, length of idx_toks)
+                if idx_expr_res.has_error or idx_expr_res.next_pos < length of idx_toks:
+                    append TypeError(line=stmt.line, message="invalid index expression in assignment: " + idx_str) to errs
+                define idx_inf: InferResult as infer_expr(idx_expr_res.node, symbols, records, functions)
+                for each ie in idx_inf.errors:
+                    append ie to errs
+                define b_opt: Optional<String> as lookup_symbol(symbols, base_name)
+                if b_opt is nothing:
+                    append TypeError(line=stmt.line, message="assignment to undeclared variable " + base_name) to errs
                 else:
-                    append TypeError(line=stmt.line, message="cannot index into type " + base_t) to errs
+                    define base_t: String as value of b_opt
+                    if base_t starts with "List<":
+                        if idx_inf.inferred_type != "Int" and idx_inf.inferred_type != "unknown":
+                            append TypeError(line=stmt.line, message="list index must be Int, got " + idx_inf.inferred_type) to errs
+                        define elem_t: String as element_type_of(base_t)
+                        if not types_compatible(elem_t, val_t) and val_t != "unknown":
+                            append TypeError(line=stmt.line, message="cannot assign " + val_t + " to element of " + base_t) to errs
+                    else if base_t starts with "Map<":
+                        define map_k: String as map_key_type_of(base_t)
+                        if not types_compatible(map_k, idx_inf.inferred_type) and idx_inf.inferred_type != "unknown":
+                            append TypeError(line=stmt.line, message="map key must be " + map_k + ", got " + idx_inf.inferred_type) to errs
+                        define map_v: String as map_val_type_of(base_t)
+                        if not types_compatible(map_v, val_t) and val_t != "unknown":
+                            append TypeError(line=stmt.line, message="cannot assign " + val_t + " to map value of type " + map_v) to errs
+                    else:
+                        append TypeError(line=stmt.line, message="cannot index into type " + base_t) to errs
         else:
             define var_name: String as trim target_str
             define v_opt: Optional<String> as lookup_symbol(symbols, var_name)
@@ -1039,6 +1079,8 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
 
     else if skind == "for-range":
         define loop_var: String as stmt.value
+        if not is_valid_identifier(loop_var):
+            append TypeError(line=stmt.line, message="invalid loop variable identifier: " + loop_var) to errs
         if stmt.child is not nothing:
             define range_node: Node as value of stmt.child
             if length of range_node.children >= 2:
@@ -1083,16 +1125,27 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
         if comma_idx != -1:
             define idx_name: String as trim (slice name_str from 0 to comma_idx)
             define itm_name: String as trim (slice name_str from comma_idx + 1 to length of string name_str)
+            if not is_valid_identifier(idx_name):
+                append TypeError(line=stmt.line, message="invalid loop index identifier: " + idx_name) to errs
+            if not is_valid_identifier(itm_name):
+                append TypeError(line=stmt.line, message="invalid loop item identifier: " + itm_name) to errs
             append VarSymbol(name=idx_name, var_type="Int", depth=current_depth + 1) to loop_symbols
             append VarSymbol(name=itm_name, var_type=item_t, depth=current_depth + 1) to loop_symbols
         else if name_str starts with "index " and name_str contains " item ":
             define item_kw_pos: Int as index of " item " in name_str
             define idx_name: String as trim (slice name_str from 6 to item_kw_pos)
             define itm_name: String as trim (slice name_str from item_kw_pos + 6 to length of string name_str)
+            if not is_valid_identifier(idx_name):
+                append TypeError(line=stmt.line, message="invalid loop index identifier: " + idx_name) to errs
+            if not is_valid_identifier(itm_name):
+                append TypeError(line=stmt.line, message="invalid loop item identifier: " + itm_name) to errs
             append VarSymbol(name=idx_name, var_type="Int", depth=current_depth + 1) to loop_symbols
             append VarSymbol(name=itm_name, var_type=item_t, depth=current_depth + 1) to loop_symbols
         else:
-            append VarSymbol(name=trim name_str, var_type=item_t, depth=current_depth + 1) to loop_symbols
+            define trimmed_item: String as trim name_str
+            if not is_valid_identifier(trimmed_item):
+                append TypeError(line=stmt.line, message="invalid loop item identifier: " + trimmed_item) to errs
+            append VarSymbol(name=trimmed_item, var_type=item_t, depth=current_depth + 1) to loop_symbols
 
         for each s in stmt.children:
             define sub_res: CheckStmtResult as check_stmt(s, loop_symbols, records, functions, current_depth + 1, enclosing_ret, true)
@@ -1131,6 +1184,8 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 append TypeError(line=stmt.line, message="delete file requires String filepath, got " + df_res.inferred_type) to errs
 
     else if skind == "test":
+        if not is_valid_identifier(stmt.value):
+            append TypeError(line=stmt.line, message="invalid test name: " + stmt.value) to errs
         define test_symbols: List<VarSymbol> as symbols
         for each s in stmt.children:
             define sub_res: CheckStmtResult as check_stmt(s, test_symbols, records, functions, current_depth + 1, enclosing_ret, in_loop)
@@ -1178,6 +1233,35 @@ function get_file_stem(path: String) -> String:
     if filename ends with ".meme" and fn_len > 5:
         return slice filename from 0 to fn_len - 5
     return filename
+
+function is_valid_identifier(name: String) -> Bool:
+    define n: Int as length of string name
+    if n == 0:
+        return false
+    for i from 0 to n - 1:
+        define ch: String as char at i of name
+        if i == 0:
+            if not (is letter ch or ch == "_"):
+                return false
+        else:
+            if not (is letter ch or is digit ch or ch == "_"):
+                return false
+    return true
+
+function is_valid_module_name(mod_name: String) -> Bool:
+    define clean: String as ""
+    for i from 0 to length of string mod_name - 1:
+        define ch: String as char at i of mod_name
+        if ch != " ":
+            set clean to clean + ch
+    if length of string clean == 0:
+        return false
+    if clean starts with "/":
+        return false
+    while clean starts with "../":
+        define cl: Int as length of string clean
+        set clean to slice clean from 3 to cl
+    return is_valid_identifier(clean)
 
 function normalize_file_path(path: String) -> String:
     define is_abs: Bool as path starts with "/"
@@ -1229,10 +1313,13 @@ function resolve_module_path(base_dir: String, mod_name: String) -> String:
     return normalize_file_path(raw)
 
 function load_module(mod_name: String, base_dir: String, call_stack: List<String>, stack_names: List<String>, use_line: Int, cache: List<ModuleExports>) -> ModuleExports:
-    define mod_path: String as resolve_module_path(base_dir, mod_name)
     define empty_recs: List<RecordDef> as empty List<RecordDef>
     define empty_fns: List<FnDef> as empty List<FnDef>
     define errs: List<TypeError> as empty List<TypeError>
+    if not is_valid_module_name(mod_name):
+        append TypeError(line=use_line, message="invalid or absolute module path: " + mod_name) to errs
+        return ModuleExports(module_name=mod_name, module_path=mod_name, records=empty_recs, functions=empty_fns, errors=errs)
+    define mod_path: String as resolve_module_path(base_dir, mod_name)
 
     # 1. Check cache
     for each cached in cache:
@@ -1358,6 +1445,8 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
 
         else if stmt.kind == "record":
             define rec_name: String as stmt.value
+            if not is_valid_identifier(rec_name):
+                append TypeError(line=stmt.line, message="invalid record identifier: " + rec_name) to all_errors
             if has_record(records, rec_name):
                 append TypeError(line=stmt.line, message="duplicate record definition " + rec_name) to all_errors
             else:
@@ -1365,6 +1454,8 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
                 for each f_node in stmt.children:
                     if f_node.kind == "field":
                         define fname: String as f_node.value
+                        if not is_valid_identifier(fname):
+                            append TypeError(line=f_node.line, message="invalid field identifier: " + fname) to all_errors
                         define has_dup: Bool as false
                         for each fd in field_defs:
                             if fd.name == fname:
@@ -1385,6 +1476,8 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
 
         else if stmt.kind == "function":
             define fn_name: String as stmt.value
+            if not is_valid_identifier(fn_name):
+                append TypeError(line=stmt.line, message="invalid function identifier: " + fn_name) to all_errors
             if fn_name == "main":
                 append TypeError(line=stmt.line, message="do not define main() -- Memelang programs are top-level statements") to all_errors
             if has_function(functions, fn_name):
@@ -1402,6 +1495,8 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
                     for each p in sig_node.children:
                         if p.kind == "param":
                             define pname: String as p.value
+                            if not is_valid_identifier(pname):
+                                append TypeError(line=p.line, message="invalid parameter identifier: " + pname) to all_errors
                             define has_dup_p: Bool as false
                             for each pn in p_names:
                                 if pn == pname:

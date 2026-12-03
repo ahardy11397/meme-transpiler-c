@@ -1,6 +1,6 @@
-Memelang v0.5.0-beta — download and go.
+Memelang v0.5.1-beta — download and go.
 
-  tar xzf memelang-v0.5.0-beta-linux-x86_64.tar.gz
+  tar xzf memelang-v0.5.1-beta-linux-x86_64.tar.gz
   ./memelang run hello.meme
 
 That's it. Write programs as plain English in .meme files.

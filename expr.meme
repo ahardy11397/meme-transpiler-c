@@ -644,7 +644,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                                 set scan_a to scan_a + 1
                         if as_pos != -1 and or_pos != -1 and as_pos < or_pos:
                             define p_res: ParseExprResult as parse_expr(tokens, cur_pos + 3, as_pos)
-                            define t_str: String as tokens_to_string(tokens, as_pos + 1, or_pos)
+                            define t_str: String as type_tokens_to_string(tokens, as_pos + 1, or_pos)
                             define d_res: ParseExprResult as parse_postfix_operand(tokens, or_pos + 2, end_pos, paren_map, pos)
                             define ch_list: List<Node> as empty List<Node>
                             append p_res.node to ch_list

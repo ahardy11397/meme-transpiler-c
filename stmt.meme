@@ -384,21 +384,22 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
 
         # 14. call <name>(<args>)
         else if tok.value == "call":
-            define fn_name: String as l_tokens[1].value
-            define open_paren: Int as -1
-            for i from 1 to num_toks - 1:
-                if l_tokens[i].value == "(":
-                    set open_paren to i
-                    break
-            define close_paren: Int as -1
-            if open_paren != -1:
-                set close_paren to find_matching_paren(l_tokens, open_paren, num_toks)
-            if open_paren != -1 and close_paren != -1:
-                set is_handled to true
-                define args: List<Node> as parse_expr_list(l_tokens, open_paren + 1, close_paren)
-                define stmt_node: Node as make_block("call", fn_name, stmt_line, args)
-                append stmt_node to statements
-                set idx to idx + 1
+            if num_toks > 1:
+                define fn_name: String as l_tokens[1].value
+                define open_paren: Int as -1
+                for i from 1 to num_toks - 1:
+                    if l_tokens[i].value == "(":
+                        set open_paren to i
+                        break
+                define close_paren: Int as -1
+                if open_paren != -1:
+                    set close_paren to find_matching_paren(l_tokens, open_paren, num_toks)
+                if open_paren != -1 and close_paren != -1:
+                    set is_handled to true
+                    define args: List<Node> as parse_expr_list(l_tokens, open_paren + 1, close_paren)
+                    define stmt_node: Node as make_block("call", fn_name, stmt_line, args)
+                    append stmt_node to statements
+                    set idx to idx + 1
 
         # 15. add <expr> to <target> / append <expr> to <target>
         else if tok.value == "add" or tok.value == "append":

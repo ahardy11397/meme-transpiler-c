@@ -142,6 +142,45 @@ run_negative_check_case "batch_c1_record_opaque" "$REPO_DIR/tests/fixtures/batch
 run_negative_check_case "batch_c1_list_contains" "$REPO_DIR/tests/fixtures/batch_c1_list_contains.meme"
 run_negative_check_case "batch_c1_or_else_non_opt" "$REPO_DIR/tests/fixtures/batch_c1_or_else_non_opt.meme"
 
+# 11. Security audit regressions (injection rejection, JSON bounds, symlink refusal)
+run_negative_check_case "security_read_json_inj" "$REPO_DIR/tests/fixtures/security_read_json_inj.meme"
+run_negative_check_case "security_empty_coll_inj" "$REPO_DIR/tests/fixtures/security_empty_coll_inj.meme"
+run_oracle_case "security_json_bounds" "$REPO_DIR/tests/fixtures/security_json_bounds.meme"
+rm -f "$TMP_DIR"/sec_*.json
+
+# Runtime symlink refusal check on transpiled binary (write file, write json, dangling symlink)
+cat > "$TMP_DIR/sec_sym.meme" <<'EOF'
+record Item:
+    name: String
+
+define cmd: String as argument 1
+if cmd == "write":
+    write file "sec_link.txt" with "pwned"
+else if cmd == "json":
+    write Item(name="pwned") as json to file "sec_link.txt"
+else if cmd == "dangling":
+    write file "sec_dangling.txt" with "pwned"
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/sec_sym.meme" -o "$TMP_DIR/sec_sym.c"
+gcc -O2 "$TMP_DIR/sec_sym.c" -lm -o "$TMP_DIR/sec_sym"
+echo -n "SAFE_TARGET" > "$TMP_DIR/sec_victim.txt"
+ln -sf "$TMP_DIR/sec_victim.txt" "$TMP_DIR/sec_link.txt"
+ln -sf "$TMP_DIR/sec_missing_target.txt" "$TMP_DIR/sec_dangling.txt"
+for op in write json dangling; do
+    echo -n "Running symlink security test ($op) ... "
+    set +e
+    (cd "$TMP_DIR" && ./sec_sym "$op") >/dev/null 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || [ "$(cat "$TMP_DIR/sec_victim.txt")" != "SAFE_TARGET" ] || [ -e "$TMP_DIR/sec_missing_target.txt" ]; then
+        echo "FAILED ($op rc=$rc)"
+        failed=$((failed + 1))
+    else
+        echo "PASS"
+        passed=$((passed + 1))
+    fi
+done
+
 echo ""
 echo "=== Summary ==="
 echo "Total passed: $passed"
