@@ -38,22 +38,28 @@ function parse_fn_params(tokens: List<Token>, start_pos: Int, end_pos: Int) -> L
         return result
     define p_depth: Int as 0
     define b_depth: Int as 0
+    define a_depth: Int as 0
     define cur_start: Int as start_pos
     for i from start_pos to end_pos - 1:
-        define val: String as tokens[i].value
-        if val == "(":
-            set p_depth to p_depth + 1
-        else if val == ")":
-            set p_depth to p_depth - 1
-        else if val == "[":
-            set b_depth to b_depth + 1
-        else if val == "]":
-            set b_depth to b_depth - 1
-        else if val == "," and p_depth == 0 and b_depth == 0:
-            if i > cur_start:
-                define p_node: Node as parse_single_param(tokens, cur_start, i)
-                append p_node to result
-            set cur_start to i + 1
+        if tokens[i].kind != "string":
+            define val: String as tokens[i].value
+            if val == "(":
+                set p_depth to p_depth + 1
+            else if val == ")":
+                set p_depth to p_depth - 1
+            else if val == "[":
+                set b_depth to b_depth + 1
+            else if val == "]":
+                set b_depth to b_depth - 1
+            else if val == "<" and (a_depth > 0 or (i > start_pos and (tokens[i - 1].value == "List" or tokens[i - 1].value == "Set" or tokens[i - 1].value == "Map" or tokens[i - 1].value == "Optional"))):
+                set a_depth to a_depth + 1
+            else if val == ">" and a_depth > 0:
+                set a_depth to a_depth - 1
+            else if val == "," and p_depth == 0 and b_depth == 0 and a_depth == 0:
+                if i > cur_start:
+                    define p_node: Node as parse_single_param(tokens, cur_start, i)
+                    append p_node to result
+                set cur_start to i + 1
     if cur_start < end_pos:
         define p_node: Node as parse_single_param(tokens, cur_start, end_pos)
         append p_node to result
@@ -221,10 +227,27 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
         # 5. set <target> to <expr>
         else if tok.value == "set":
             define to_pos: Int as -1
+            define p_d: Int as 0
+            define b_d: Int as 0
+            define c_d: Int as 0
             for i from 1 to num_toks - 1:
-                if l_tokens[i].value == "to":
-                    set to_pos to i
-                    break
+                if l_tokens[i].kind != "string":
+                    define tv: String as l_tokens[i].value
+                    if tv == "(":
+                        set p_d to p_d + 1
+                    else if tv == ")":
+                        set p_d to p_d - 1
+                    else if tv == "[":
+                        set b_d to b_d + 1
+                    else if tv == "]":
+                        set b_d to b_d - 1
+                    else if tv == "{":
+                        set c_d to c_d + 1
+                    else if tv == "}":
+                        set c_d to c_d - 1
+                    else if tv == "to" and p_d == 0 and b_d == 0 and c_d == 0:
+                        set to_pos to i
+                        break
             if to_pos != -1:
                 set is_handled to true
                 define target_str: String as tokens_to_string(l_tokens, 1, to_pos)
@@ -404,10 +427,27 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
         # 15. add <expr> to <target> / append <expr> to <target>
         else if tok.value == "add" or tok.value == "append":
             define to_pos: Int as -1
+            define p_d: Int as 0
+            define b_d: Int as 0
+            define c_d: Int as 0
             for i from 1 to num_toks - 1:
-                if l_tokens[i].value == "to":
-                    set to_pos to i
-                    break
+                if l_tokens[i].kind != "string":
+                    define tv: String as l_tokens[i].value
+                    if tv == "(":
+                        set p_d to p_d + 1
+                    else if tv == ")":
+                        set p_d to p_d - 1
+                    else if tv == "[":
+                        set b_d to b_d + 1
+                    else if tv == "]":
+                        set b_d to b_d - 1
+                    else if tv == "{":
+                        set c_d to c_d + 1
+                    else if tv == "}":
+                        set c_d to c_d - 1
+                    else if tv == "to" and p_d == 0 and b_d == 0 and c_d == 0:
+                        set to_pos to i
+                        break
             if to_pos != -1:
                 set is_handled to true
                 define expr_res: ParseExprResult as parse_expr(l_tokens, 1, to_pos)
@@ -455,10 +495,27 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
         # 16. remove <expr> from <target>
         else if tok.value == "remove":
             define from_pos: Int as -1
+            define p_d: Int as 0
+            define b_d: Int as 0
+            define c_d: Int as 0
             for i from 1 to num_toks - 1:
-                if l_tokens[i].value == "from":
-                    set from_pos to i
-                    break
+                if l_tokens[i].kind != "string":
+                    define tv: String as l_tokens[i].value
+                    if tv == "(":
+                        set p_d to p_d + 1
+                    else if tv == ")":
+                        set p_d to p_d - 1
+                    else if tv == "[":
+                        set b_d to b_d + 1
+                    else if tv == "]":
+                        set b_d to b_d - 1
+                    else if tv == "{":
+                        set c_d to c_d + 1
+                    else if tv == "}":
+                        set c_d to c_d - 1
+                    else if tv == "from" and p_d == 0 and b_d == 0 and c_d == 0:
+                        set from_pos to i
+                        break
             if from_pos != -1:
                 set is_handled to true
                 define target_str: String as tokens_to_string(l_tokens, from_pos + 1, num_toks)
@@ -514,11 +571,29 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
             else:
                 define as_pos: Int as -1
                 define file_pos: Int as -1
+                define p_d: Int as 0
+                define b_d: Int as 0
+                define c_d: Int as 0
                 for i from 1 to num_toks - 1:
-                    if l_tokens[i].value == "as":
-                        set as_pos to i
-                    else if l_tokens[i].value == "file":
-                        set file_pos to i
+                    if l_tokens[i].kind != "string":
+                        define tv: String as l_tokens[i].value
+                        if tv == "(":
+                            set p_d to p_d + 1
+                        else if tv == ")":
+                            set p_d to p_d - 1
+                        else if tv == "[":
+                            set b_d to b_d + 1
+                        else if tv == "]":
+                            set b_d to b_d - 1
+                        else if tv == "{":
+                            set c_d to c_d + 1
+                        else if tv == "}":
+                            set c_d to c_d - 1
+                        else if p_d == 0 and b_d == 0 and c_d == 0:
+                            if tv == "as" and as_pos == -1:
+                                set as_pos to i
+                            else if tv == "file":
+                                set file_pos to i
                 if as_pos != -1 and file_pos != -1 and as_pos < file_pos:
                     set is_handled to true
                     define expr_res: ParseExprResult as parse_expr(l_tokens, 1, as_pos)
@@ -539,6 +614,74 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                 define stmt_node: Node as make_node("delete-file", "", stmt_line, optional p_res.node, ch_list)
                 append stmt_node to statements
                 set idx to idx + 1
+
+        # 21. sort <target> [ascending|descending]
+        else if tok.value == "sort" and (num_toks == 2 or (num_toks == 3 and (l_tokens[2].value == "ascending" or l_tokens[2].value == "descending"))) and l_tokens[1].kind != "string":
+            set is_handled to true
+            define dir: String as "ascending"
+            if num_toks == 3:
+                set dir to l_tokens[2].value
+            define tgt_node: Node as make_leaf("identifier", l_tokens[1].value, stmt_line)
+            define stmt_node: Node as make_node("sort", dir, stmt_line, optional tgt_node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
+
+        # 22. filter <target> where <predicate>
+        else if tok.value == "filter" and num_toks >= 4 and l_tokens[1].kind != "string" and l_tokens[2].kind != "string" and l_tokens[2].value == "where":
+            set is_handled to true
+            define pred_res: ParseExprResult as parse_expr(l_tokens, 3, num_toks)
+            define stmt_node: Node as make_node("filter", l_tokens[1].value, stmt_line, optional pred_res.node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
+
+        # 23. match <expr>: / when <literal>: / otherwise:
+        else if tok.value == "match" and num_toks >= 2:
+            set is_handled to true
+            define tgt_end: Int as num_toks
+            if l_tokens[num_toks - 1].value == ":":
+                set tgt_end to num_toks - 1
+            define tgt_res: ParseExprResult as parse_expr(l_tokens, 1, tgt_end)
+            define cases: List<Node> as empty List<Node>
+            set idx to idx + 1
+            while idx < end_idx:
+                if length of lines[idx].tokens == 0 or lines[idx].tokens[0].kind == "comment":
+                    set idx to idx + 1
+                else:
+                    break
+            if idx < end_idx and lines[idx].col > col:
+                define case_col: Int as lines[idx].col
+                while idx < end_idx:
+                    define cl: Line as lines[idx]
+                    if cl.col < case_col:
+                        break
+                    if length of cl.tokens == 0 or cl.tokens[0].kind == "comment":
+                        set idx to idx + 1
+                        continue
+                    if cl.col == case_col:
+                        define c_toks: List<Token> as cl.tokens
+                        define c_num: Int as length of c_toks
+                        define c_line: Int as cl.line
+                        if c_toks[0].value == "when" and c_num >= 2:
+                            define val_end: Int as c_num
+                            if c_toks[c_num - 1].value == ":":
+                                set val_end to c_num - 1
+                            define val_res: ParseExprResult as parse_expr(c_toks, 1, val_end)
+                            define body_res: ParseStmtListResult as parse_statements(lines, idx + 1, end_idx, case_col + 1)
+                            define c_node: Node as make_node("case", "when", c_line, optional val_res.node, body_res.statements)
+                            append c_node to cases
+                            set idx to body_res.next_pos
+                        else if c_toks[0].value == "otherwise":
+                            define body_res: ParseStmtListResult as parse_statements(lines, idx + 1, end_idx, case_col + 1)
+                            define c_node: Node as make_block("case", "otherwise", c_line, body_res.statements)
+                            append c_node to cases
+                            set idx to body_res.next_pos
+                            break
+                        else:
+                            break
+                    else:
+                        break
+            define stmt_node: Node as make_node("match", "", stmt_line, optional tgt_res.node, cases)
+            append stmt_node to statements
 
         # Opaque fallback
         if not is_handled:

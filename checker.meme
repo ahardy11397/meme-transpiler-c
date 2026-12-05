@@ -243,6 +243,64 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             return ok_infer(value of opt_t)
         return err_infer("unknown", expr.line, "unknown name " + expr.value)
 
+    if ekind == "map":
+        define num_entries: Int as length of expr.children
+        if num_entries == 0:
+            return err_infer("unknown", expr.line, "cannot infer types of empty map literal {}; use empty Map<K, V>")
+        define errs: List<TypeError> as empty List<TypeError>
+        define first_entry: Node as expr.children[0]
+        if length of first_entry.children < 2:
+            return err_infer("unknown", expr.line, "invalid map entry")
+        define k0_res: InferResult as infer_expr(first_entry.children[0], symbols, records, functions)
+        define v0_res: InferResult as infer_expr(first_entry.children[1], symbols, records, functions)
+        for each e in k0_res.errors:
+            append e to errs
+        for each e in v0_res.errors:
+            append e to errs
+        define k_t: String as k0_res.inferred_type
+        define v_t: String as v0_res.inferred_type
+        define map_t: String as "Map<" + k_t + ", " + v_t + ">"
+        if k_t != "unknown" and v_t != "unknown" and not is_valid_type(map_t, records, ""):
+            append TypeError(line=expr.line, message="invalid map literal type " + map_t) to errs
+        for i from 1 to num_entries - 1:
+            define entry: Node as expr.children[i]
+            if length of entry.children >= 2:
+                define kr: InferResult as infer_expr(entry.children[0], symbols, records, functions)
+                define vr: InferResult as infer_expr(entry.children[1], symbols, records, functions)
+                for each e in kr.errors:
+                    append e to errs
+                for each e in vr.errors:
+                    append e to errs
+                if not types_compatible(k_t, kr.inferred_type) and kr.inferred_type != "unknown" and k_t != "unknown":
+                    append TypeError(line=entry.line, message="map literal key expected " + k_t + ", got " + kr.inferred_type) to errs
+                if not types_compatible(v_t, vr.inferred_type) and vr.inferred_type != "unknown" and v_t != "unknown":
+                    append TypeError(line=entry.line, message="map literal value expected " + v_t + ", got " + vr.inferred_type) to errs
+        return InferResult(inferred_type=map_t, errors=errs)
+
+    if ekind == "map_get_default":
+        if expr.child is nothing or length of expr.children < 2:
+            return ok_infer("unknown")
+        define tgt_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+        define key_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+        define def_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+        define errs: List<TypeError> as tgt_res.errors
+        for each e in key_res.errors:
+            append e to errs
+        for each e in def_res.errors:
+            append e to errs
+        define tgt_t: String as tgt_res.inferred_type
+        if tgt_t starts with "Map<":
+            define k_t: String as map_key_type_of(tgt_t)
+            define v_t: String as map_val_type_of(tgt_t)
+            if not types_compatible(k_t, key_res.inferred_type) and key_res.inferred_type != "unknown":
+                append TypeError(line=expr.line, message="map key lookup expected " + k_t + ", got " + key_res.inferred_type) to errs
+            if not types_compatible(v_t, def_res.inferred_type) and def_res.inferred_type != "unknown":
+                append TypeError(line=expr.line, message="map default value expected " + v_t + ", got " + def_res.inferred_type) to errs
+            return InferResult(inferred_type=v_t, errors=errs)
+        if tgt_t != "unknown":
+            append TypeError(line=expr.line, message="map default lookup requires Map target, got " + tgt_t) to errs
+        return InferResult(inferred_type="unknown", errors=errs)
+
     if ekind == "list":
         define empty_errs: List<TypeError> as empty List<TypeError>
         define num_elements: Int as length of expr.children
@@ -635,7 +693,14 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 return ok_infer(slice expr.value from 5 to r_len)
             return ok_infer("String")
         if expr.value == "read_file":
-            return ok_infer("Optional<String>")
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define p_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in p_res.errors:
+                    append e to errs
+                if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="read string from file requires String path, got " + p_res.inferred_type) to errs
+            return InferResult(inferred_type="String", errors=errs)
         if expr.value == "file_exists":
             return ok_infer("Bool")
         if expr.value starts with "read_json_record:":
@@ -659,15 +724,29 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 return ok_infer("Optional<List<" + rjs_name + ">>")
             return ok_infer("List<" + rjs_name + ">")
         if expr.value starts with "read_json_file: ":
+            define errs: List<TypeError> as empty List<TypeError>
             define fj_len: Int as length of string expr.value
             define fj_t: String as ""
             if fj_len > 16:
                 set fj_t to slice expr.value from 16 to fj_len
             if fj_t != "List<Int>" and fj_t != "List<Float>" and fj_t != "List<String>" and fj_t != "List<Bool>":
                 return err_infer("unknown", expr.line, "invalid read json file list type: " + fj_t)
-            if length of expr.children > 1 and expr.children[1].value == "nothing":
-                return ok_infer("Optional<" + fj_t + ">")
-            return ok_infer(fj_t)
+            if length of expr.children > 0:
+                define p_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+                for each e in p_res.errors:
+                    append e to errs
+                if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="read json file requires String path, got " + p_res.inferred_type) to errs
+            if length of expr.children > 1:
+                if expr.children[1].kind == "nothing":
+                    return InferResult(inferred_type="Optional<" + fj_t + ">", errors=errs)
+                define d_res: InferResult as infer_expr(expr.children[1], symbols, records, functions)
+                for each e in d_res.errors:
+                    append e to errs
+                if not types_compatible(fj_t, d_res.inferred_type) and d_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="read json file fallback must have type " + fj_t + ", got " + d_res.inferred_type) to errs
+                return InferResult(inferred_type=fj_t, errors=errs)
+            return InferResult(inferred_type=fj_t, errors=errs)
         return ok_infer("unknown")
 
     if ekind == "binary_op":
@@ -730,6 +809,12 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if right_t != "Int" and right_t != "unknown":
                     append TypeError(line=expr.line, message="integer value of or else default must be Int, got " + right_t) to errs
                 return InferResult(inferred_type="Int", errors=errs)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_file":
+                if expr.children[1].kind == "nothing" or right_t == "nothing" or right_t == "Optional<Void>":
+                    return InferResult(inferred_type="Optional<String>", errors=errs)
+                if right_t != "String" and right_t != "unknown":
+                    append TypeError(line=expr.line, message="read string from file or else default must be String, got " + right_t) to errs
+                return InferResult(inferred_type="String", errors=errs)
             if left_t starts with "Optional<":
                 if right_t == "nothing" or right_t == "Optional<Void>":
                     return InferResult(inferred_type=left_t, errors=errs)
@@ -751,6 +836,15 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 append TypeError(line=expr.line, message=op + " target must be String, got " + left_t) to errs
             if right_t != "String" and right_t != "unknown":
                 append TypeError(line=expr.line, message=op + " operand must be String, got " + right_t) to errs
+            return InferResult(inferred_type="Bool", errors=errs)
+        if op == "has key":
+            if left_t starts with "Map<":
+                define k_t: String as map_key_type_of(left_t)
+                if not types_compatible(k_t, right_t) and right_t != "unknown" and k_t != "unknown":
+                    append TypeError(line=expr.line, message="map key check expected " + k_t + ", got " + right_t) to errs
+                return InferResult(inferred_type="Bool", errors=errs)
+            if left_t != "unknown":
+                append TypeError(line=expr.line, message="has key requires Map target, got " + left_t) to errs
             return InferResult(inferred_type="Bool", errors=errs)
         if op == "contains":
             if left_t == "String":
@@ -779,6 +873,30 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
 
     return ok_infer("unknown")
 
+function find_filter_item_var(expr: Node, symbols: List<VarSymbol>) -> String:
+    if expr.kind == "identifier":
+        if expr.value != "true" and expr.value != "false":
+            define opt_s: Optional<String> as lookup_symbol(symbols, expr.value)
+            if opt_s is nothing:
+                return expr.value
+        return ""
+    if expr.kind == "record_init":
+        for each f in expr.children:
+            if f.child is not nothing:
+                define found: String as find_filter_item_var(value of f.child, symbols)
+                if length of string found > 0:
+                    return found
+        return ""
+    if expr.child is not nothing:
+        define found: String as find_filter_item_var(value of expr.child, symbols)
+        if length of string found > 0:
+            return found
+    for each c in expr.children:
+        define found: String as find_filter_item_var(c, symbols)
+        if length of string found > 0:
+            return found
+    return ""
+
 function block_returns_on_all_paths(stmts: List<Node>) -> Bool:
     for each s in stmts:
         if stmt_returns_on_all_paths(s):
@@ -802,7 +920,135 @@ function stmt_returns_on_all_paths(s: Node) -> Bool:
                 if not block_returns_on_all_paths(b.children):
                     return false
         return true
+    if s.kind == "match":
+        define has_when: Bool as false
+        define has_otherwise: Bool as false
+        for each c in s.children:
+            if c.kind == "case":
+                if c.value == "when":
+                    set has_when to true
+                    if not block_returns_on_all_paths(c.children):
+                        return false
+                else if c.value == "otherwise":
+                    set has_otherwise to true
+                    if not block_returns_on_all_paths(c.children):
+                        return false
+        return has_when and has_otherwise
     return false
+
+function validate_json_field_type(ftype: String, fname: String, rec_name: String, records: List<RecordDef>, visited: List<String>, line: Int) -> List<TypeError>:
+    define errs: List<TypeError> as empty List<TypeError>
+    define base_t: String as ftype
+    if ftype starts with "Optional<" and ftype ends with ">":
+        set base_t to element_type_of(ftype)
+
+    if has_record(records, base_t):
+        define seen: Bool as false
+        for each v in visited:
+            if v == base_t:
+                set seen to true
+                break
+        if not seen:
+            define next_vis: List<String> as visited
+            append base_t to next_vis
+            define r_opt: Optional<RecordDef> as find_record(records, base_t)
+            if r_opt is not nothing:
+                define sub_rec: RecordDef as value of r_opt
+                for each sf in sub_rec.fields:
+                    define sub_errs: List<TypeError> as validate_json_field_type(sf.field_type, sf.name, base_t, records, next_vis, line)
+                    for each se in sub_errs:
+                        append se to errs
+        return errs
+
+    if base_t == "Int" or base_t == "Float" or base_t == "String" or base_t == "Bool":
+        return errs
+
+    if base_t starts with "List<" and base_t ends with ">":
+        define el_t: String as element_type_of(base_t)
+        define el_base: String as el_t
+        if el_t starts with "Optional<" and el_t ends with ">":
+            set el_base to element_type_of(el_t)
+        if has_record(records, el_base):
+            define seen: Bool as false
+            for each v in visited:
+                if v == el_base:
+                    set seen to true
+                    break
+            if not seen:
+                define next_vis: List<String> as visited
+                append el_base to next_vis
+                define r_opt: Optional<RecordDef> as find_record(records, el_base)
+                if r_opt is not nothing:
+                    define sub_rec: RecordDef as value of r_opt
+                    for each sf in sub_rec.fields:
+                        define sub_errs: List<TypeError> as validate_json_field_type(sf.field_type, sf.name, el_base, records, next_vis, line)
+                        for each se in sub_errs:
+                            append se to errs
+            return errs
+        if el_base == "Int" or el_base == "Float" or el_base == "String" or el_base == "Bool":
+            return errs
+        append TypeError(line=line, message="write json record " + rec_name + " field " + fname + " has unsupported List element type " + el_t + " in JSON") to errs
+        return errs
+
+    if base_t starts with "Set<" and base_t ends with ">":
+        define el_t: String as element_type_of(base_t)
+        if has_record(records, el_t):
+            define seen: Bool as false
+            for each v in visited:
+                if v == el_t:
+                    set seen to true
+                    break
+            if not seen:
+                define next_vis: List<String> as visited
+                append el_t to next_vis
+                define r_opt: Optional<RecordDef> as find_record(records, el_t)
+                if r_opt is not nothing:
+                    define sub_rec: RecordDef as value of r_opt
+                    for each sf in sub_rec.fields:
+                        define sub_errs: List<TypeError> as validate_json_field_type(sf.field_type, sf.name, el_t, records, next_vis, line)
+                        for each se in sub_errs:
+                            append se to errs
+            return errs
+        if el_t == "Int" or el_t == "Float" or el_t == "String" or el_t == "Bool":
+            return errs
+        append TypeError(line=line, message="write json record " + rec_name + " field " + fname + " has unsupported Set element type " + el_t + " in JSON") to errs
+        return errs
+
+    if base_t starts with "Map<" and base_t ends with ">":
+        define kt: String as map_key_type_of(base_t)
+        define vt: String as map_val_type_of(base_t)
+        if kt != "String" and kt != "Int":
+            append TypeError(line=line, message="write json record " + rec_name + " field " + fname + " Map key must be String or Int in JSON, got " + kt) to errs
+            return errs
+        define v_base: String as vt
+        if vt starts with "Optional<" and vt ends with ">":
+            set v_base to element_type_of(vt)
+        if has_record(records, v_base):
+            define seen: Bool as false
+            for each v in visited:
+                if v == v_base:
+                    set seen to true
+                    break
+            if not seen:
+                define next_vis: List<String> as visited
+                append v_base to next_vis
+                define r_opt: Optional<RecordDef> as find_record(records, v_base)
+                if r_opt is not nothing:
+                    define sub_rec: RecordDef as value of r_opt
+                    for each sf in sub_rec.fields:
+                        define sub_errs: List<TypeError> as validate_json_field_type(sf.field_type, sf.name, v_base, records, next_vis, line)
+                        for each se in sub_errs:
+                            append se to errs
+            return errs
+        if v_base == "Int" or v_base == "Float" or v_base == "String" or v_base == "Bool":
+            return errs
+        if v_base starts with "List<" or v_base starts with "Set<" or v_base starts with "Map<":
+            return validate_json_field_type(v_base, fname, rec_name, records, visited, line)
+        append TypeError(line=line, message="write json record " + rec_name + " field " + fname + " has unsupported Map value type " + vt + " in JSON") to errs
+        return errs
+
+    append TypeError(line=line, message="write json record " + rec_name + " field " + fname + " has unsupported type " + ftype + " in JSON") to errs
+    return errs
 
 function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>, current_depth: Int, enclosing_ret: String, in_loop: Bool) -> CheckStmtResult:
     define skind: String as stmt.kind
@@ -1174,6 +1420,144 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
     else if skind == "use":
         if current_depth > 0 or length of string enclosing_ret > 0 or in_loop:
             append TypeError(line=stmt.line, message="use statement is only allowed at the top level") to errs
+
+    else if skind == "write":
+        if length of stmt.children > 0:
+            define fp_res: InferResult as infer_expr(stmt.children[0], symbols, records, functions)
+            for each e in fp_res.errors:
+                append e to errs
+            if fp_res.inferred_type != "String" and fp_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="write filepath must be String, got " + fp_res.inferred_type) to errs
+        if stmt.child is not nothing:
+            define tgt_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in tgt_res.errors:
+                append e to errs
+            if stmt.value == "file":
+                if tgt_res.inferred_type != "String" and tgt_res.inferred_type != "unknown":
+                    append TypeError(line=stmt.line, message="write file requires String content, got " + tgt_res.inferred_type) to errs
+            else:
+                define tgt_t: String as tgt_res.inferred_type
+                if tgt_t != "unknown":
+                    define rec_name: String as ""
+                    if has_record(records, tgt_t):
+                        set rec_name to tgt_t
+                    else if tgt_t starts with "List<" and tgt_t ends with ">":
+                        define el_rec: String as element_type_of(tgt_t)
+                        if has_record(records, el_rec):
+                            set rec_name to el_rec
+                    if length of string rec_name == 0:
+                        append TypeError(line=stmt.line, message="write json target must be a Record or List<Record>, got " + tgt_t) to errs
+                    else:
+                        define wrec_opt: Optional<RecordDef> as find_record(records, rec_name)
+                        if wrec_opt is not nothing:
+                            define wrec: RecordDef as value of wrec_opt
+                            define init_vis: List<String> as empty List<String>
+                            append rec_name to init_vis
+                            for each wf in wrec.fields:
+                                define wf_errs: List<TypeError> as validate_json_field_type(wf.field_type, wf.name, rec_name, records, init_vis, stmt.line)
+                                for each wfe in wf_errs:
+                                    append wfe to errs
+
+    else if skind == "sort":
+        if stmt.child is not nothing:
+            define tgt_name: String as (value of stmt.child).value
+            define v_opt: Optional<String> as lookup_symbol(symbols, tgt_name)
+            if v_opt is nothing:
+                append TypeError(line=stmt.line, message="cannot sort undeclared variable " + tgt_name) to errs
+            else:
+                define tgt_t: String as value of v_opt
+                if not (tgt_t starts with "List<"):
+                    append TypeError(line=stmt.line, message="sort requires a List variable, got " + tgt_t) to errs
+                else:
+                    define el_t: String as element_type_of(tgt_t)
+                    if el_t != "Int" and el_t != "Float" and el_t != "String" and el_t != "Bool":
+                        append TypeError(line=stmt.line, message="sort requires List<Int|Float|String|Bool>, got " + tgt_t) to errs
+
+    else if skind == "filter":
+        define tgt_name: String as stmt.value
+        define v_opt: Optional<String> as lookup_symbol(symbols, tgt_name)
+        if v_opt is nothing:
+            append TypeError(line=stmt.line, message="cannot filter undeclared variable " + tgt_name) to errs
+        else:
+            define tgt_t: String as value of v_opt
+            if not (tgt_t starts with "List<"):
+                append TypeError(line=stmt.line, message="filter requires a List variable, got " + tgt_t) to errs
+            else if stmt.child is not nothing:
+                define el_t: String as element_type_of(tgt_t)
+                define pred: Node as value of stmt.child
+                define item_var: String as find_filter_item_var(pred, symbols)
+                if length of string item_var == 0:
+                    set item_var to "item"
+                if not is_valid_identifier(item_var):
+                    append TypeError(line=stmt.line, message="invalid filter item variable: " + item_var) to errs
+                define pred_syms: List<VarSymbol> as symbols
+                append VarSymbol(name=item_var, var_type=el_t, depth=current_depth + 1) to pred_syms
+                define pred_res: InferResult as infer_expr(pred, pred_syms, records, functions)
+                for each e in pred_res.errors:
+                    append e to errs
+                if pred_res.inferred_type != "Bool" and pred_res.inferred_type != "unknown":
+                    append TypeError(line=stmt.line, message="filter predicate must evaluate to Bool, got " + pred_res.inferred_type) to errs
+
+    else if skind == "match":
+        define tgt_t: String as "unknown"
+        if stmt.child is not nothing:
+            define tgt_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in tgt_res.errors:
+                append e to errs
+            set tgt_t to tgt_res.inferred_type
+        if tgt_t != "Int" and tgt_t != "String" and tgt_t != "Bool" and tgt_t != "unknown":
+            append TypeError(line=stmt.line, message="match expression must evaluate to Int, String, or Bool, got " + tgt_t) to errs
+        if length of stmt.children == 0:
+            append TypeError(line=stmt.line, message="match statement must contain at least one when or otherwise clause") to errs
+        define seen_labels: List<String> as empty List<String>
+        for each c in stmt.children:
+            if c.kind == "case":
+                if c.value == "when":
+                    if c.child is nothing:
+                        append TypeError(line=c.line, message="match when clause missing case label") to errs
+                    else:
+                        define cval: Node as value of c.child
+                        define is_lit: Bool as false
+                        define lbl_key: String as ""
+                        if cval.kind == "int":
+                            set is_lit to true
+                            set lbl_key to "int:" + cval.value
+                        else if cval.kind == "unary_op" and cval.value == "-" and cval.child is not nothing and (value of cval.child).kind == "int":
+                            set is_lit to true
+                            define d_val: String as (value of cval.child).value
+                            if d_val == "0":
+                                set lbl_key to "int:0"
+                            else:
+                                set lbl_key to "int:-" + d_val
+                        else if cval.kind == "string":
+                            set is_lit to true
+                            set lbl_key to "str:" + cval.value
+                        else if cval.kind == "identifier" and (cval.value == "true" or cval.value == "false"):
+                            set is_lit to true
+                            set lbl_key to "bool:" + cval.value
+                        if not is_lit:
+                            append TypeError(line=c.line, message="match when case label must be a literal") to errs
+                        else:
+                            define l_res: InferResult as infer_expr(cval, symbols, records, functions)
+                            for each e in l_res.errors:
+                                append e to errs
+                            if tgt_t != "unknown" and l_res.inferred_type != tgt_t and l_res.inferred_type != "unknown":
+                                append TypeError(line=c.line, message="match case label type " + l_res.inferred_type + " does not match expression type " + tgt_t) to errs
+                            define dup_lbl: Bool as false
+                            for each sl in seen_labels:
+                                if sl == lbl_key:
+                                    set dup_lbl to true
+                                    break
+                            if dup_lbl:
+                                append TypeError(line=c.line, message="duplicate match case label") to errs
+                            else:
+                                append lbl_key to seen_labels
+                define case_syms: List<VarSymbol> as symbols
+                for each cs in c.children:
+                    define sub_res: CheckStmtResult as check_stmt(cs, case_syms, records, functions, current_depth + 1, enclosing_ret, in_loop)
+                    set case_syms to sub_res.new_symbols
+                    for each e in sub_res.errors:
+                        append e to errs
 
     else if skind == "delete-file":
         if stmt.child is not nothing:

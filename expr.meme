@@ -64,7 +64,7 @@ function try_consume_unary_prefix(tokens: List<Token>, cur_pos: Int, end_pos: In
     if u_tok.value == "is" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "digit" or tokens[cur_pos + 1].value == "letter" or tokens[cur_pos + 1].value == "upper" or tokens[cur_pos + 1].value == "lower"):
         return UnaryPrefixStep(matched=true, kind="is_" + tokens[cur_pos + 1].value, val="", next_pos=cur_pos + 2)
     if u_tok.value == "length" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "of":
-        if cur_pos + 2 < end_pos and tokens[cur_pos + 2].value == "string":
+        if cur_pos + 3 < end_pos and (tokens[cur_pos + 2].value == "string" or tokens[cur_pos + 2].value == "set"):
             return UnaryPrefixStep(matched=true, kind="builtin", val="length", next_pos=cur_pos + 3)
         return UnaryPrefixStep(matched=true, kind="builtin", val="length", next_pos=cur_pos + 2)
     if u_tok.value == "argument" and (cur_pos + 1 >= end_pos or tokens[cur_pos + 1].value != "count"):
@@ -102,7 +102,7 @@ function scan_expr_tail_end(tokens: List<Token>, start_pos: Int, end_pos: Int, p
         else:
             if tokens[scan_k].kind != "string":
                 define kv: String as tokens[scan_k].value
-                if kv == "==" or kv == "!=" or kv == "<" or kv == ">" or kv == "<=" or kv == ">=" or kv == "contains" or kv == "is" or kv == "and" or kv == "starts_with" or kv == "ends_with":
+                if kv == "==" or kv == "!=" or kv == "<" or kv == ">" or kv == "<=" or kv == ">=" or kv == "contains" or kv == "is" or kv == "and" or kv == "has" or kv == "starts_with" or kv == "ends_with":
                     return scan_k
                 if kv == "or":
                     if scan_k + 1 >= end_pos or tokens[scan_k + 1].value != "else":
@@ -182,6 +182,84 @@ function parse_replace_expr(tokens: List<Token>, cur_pos: Int, end_pos: Int, par
         return ParseExprResult(node=make_block("builtin", "replace", tok.line, ch_list), next_pos=tail_end, has_error=false)
     return ParseExprResult(node=make_leaf("identifier", tok.value, tok.line), next_pos=cur_pos + 1, has_error=false)
 
+function parse_map_entries(tokens: List<Token>, start_pos: Int, end_pos: Int, line_num: Int) -> ParseExprResult:
+    define entries: List<Node> as empty List<Node>
+    if start_pos >= end_pos:
+        return ParseExprResult(node=make_block("map", "", line_num, entries), next_pos=end_pos, has_error=false)
+    define p_depth: Int as 0
+    define b_depth: Int as 0
+    define c_depth: Int as 0
+    define a_depth: Int as 0
+    define cur_start: Int as start_pos
+    define spans_start: List<Int> as empty List<Int>
+    define spans_end: List<Int> as empty List<Int>
+    for i from start_pos to end_pos - 1:
+        if tokens[i].kind != "string":
+            define val: String as tokens[i].value
+            if val == "(":
+                set p_depth to p_depth + 1
+            else if val == ")":
+                set p_depth to p_depth - 1
+            else if val == "[":
+                set b_depth to b_depth + 1
+            else if val == "]":
+                set b_depth to b_depth - 1
+            else if val == "{":
+                set c_depth to c_depth + 1
+            else if val == "}":
+                set c_depth to c_depth - 1
+            else if val == "<" and (a_depth > 0 or (i > start_pos and (tokens[i - 1].value == "List" or tokens[i - 1].value == "Set" or tokens[i - 1].value == "Map" or tokens[i - 1].value == "Optional"))):
+                set a_depth to a_depth + 1
+            else if val == ">" and a_depth > 0:
+                set a_depth to a_depth - 1
+            else if val == "," and p_depth == 0 and b_depth == 0 and c_depth == 0 and a_depth == 0:
+                if i > cur_start:
+                    append cur_start to spans_start
+                    append i to spans_end
+                set cur_start to i + 1
+    if cur_start < end_pos:
+        append cur_start to spans_start
+        append end_pos to spans_end
+    for si from 0 to length of spans_start - 1:
+        define es: Int as spans_start[si]
+        define ee: Int as spans_end[si]
+        define ep: Int as 0
+        define eb: Int as 0
+        define ec: Int as 0
+        define ea: Int as 0
+        define colon_pos: Int as -1
+        for k from es to ee - 1:
+            if tokens[k].kind != "string":
+                define kv: String as tokens[k].value
+                if kv == "(":
+                    set ep to ep + 1
+                else if kv == ")":
+                    set ep to ep - 1
+                else if kv == "[":
+                    set eb to eb + 1
+                else if kv == "]":
+                    set eb to eb - 1
+                else if kv == "{":
+                    set ec to ec + 1
+                else if kv == "}":
+                    set ec to ec - 1
+                else if kv == "<" and (ea > 0 or (k > es and (tokens[k - 1].value == "List" or tokens[k - 1].value == "Set" or tokens[k - 1].value == "Map" or tokens[k - 1].value == "Optional"))):
+                    set ea to ea + 1
+                else if kv == ">" and ea > 0:
+                    set ea to ea - 1
+                else if kv == ":" and ep == 0 and eb == 0 and ec == 0 and ea == 0:
+                    set colon_pos to k
+                    break
+        if colon_pos == -1 or colon_pos == es or colon_pos + 1 >= ee:
+            return ParseExprResult(node=make_opaque(tokens_to_string(tokens, start_pos, end_pos), line_num), next_pos=end_pos, has_error=true)
+        define k_res: ParseExprResult as parse_expr(tokens, es, colon_pos)
+        define v_res: ParseExprResult as parse_expr(tokens, colon_pos + 1, ee)
+        define kv_list: List<Node> as empty List<Node>
+        append k_res.node to kv_list
+        append v_res.node to kv_list
+        append make_block("map_entry", "", tokens[es].line, kv_list) to entries
+    return ParseExprResult(node=make_block("map", "", line_num, entries), next_pos=end_pos, has_error=false)
+
 function find_matching_paren(tokens: List<Token>, open_pos: Int, end_pos: Int) -> Int:
     define depth: Int as 0
     for i from open_pos to end_pos - 1:
@@ -200,22 +278,33 @@ function parse_expr_list(tokens: List<Token>, start_pos: Int, end_pos: Int) -> L
         return result
     define p_depth: Int as 0
     define b_depth: Int as 0
+    define c_depth: Int as 0
+    define a_depth: Int as 0
     define cur_start: Int as start_pos
     for i from start_pos to end_pos - 1:
-        define val: String as tokens[i].value
-        if val == "(":
-            set p_depth to p_depth + 1
-        else if val == ")":
-            set p_depth to p_depth - 1
-        else if val == "[":
-            set b_depth to b_depth + 1
-        else if val == "]":
-            set b_depth to b_depth - 1
-        else if val == "," and p_depth == 0 and b_depth == 0:
-            if i > cur_start:
-                define sub_res: ParseExprResult as parse_expr(tokens, cur_start, i)
-                append sub_res.node to result
-            set cur_start to i + 1
+        if tokens[i].kind != "string":
+            define val: String as tokens[i].value
+            if val == "(":
+                set p_depth to p_depth + 1
+            else if val == ")":
+                set p_depth to p_depth - 1
+            else if val == "[":
+                set b_depth to b_depth + 1
+            else if val == "]":
+                set b_depth to b_depth - 1
+            else if val == "{":
+                set c_depth to c_depth + 1
+            else if val == "}":
+                set c_depth to c_depth - 1
+            else if val == "<" and (a_depth > 0 or (i > start_pos and (tokens[i - 1].value == "List" or tokens[i - 1].value == "Set" or tokens[i - 1].value == "Map" or tokens[i - 1].value == "Optional"))):
+                set a_depth to a_depth + 1
+            else if val == ">" and a_depth > 0:
+                set a_depth to a_depth - 1
+            else if val == "," and p_depth == 0 and b_depth == 0 and c_depth == 0 and a_depth == 0:
+                if i > cur_start:
+                    define sub_res: ParseExprResult as parse_expr(tokens, cur_start, i)
+                    append sub_res.node to result
+                set cur_start to i + 1
     if cur_start < end_pos:
         define sub_res: ParseExprResult as parse_expr(tokens, cur_start, end_pos)
         append sub_res.node to result
@@ -237,22 +326,33 @@ function parse_record_inits(tokens: List<Token>, start_pos: Int, end_pos: Int) -
         return result
     define p_depth: Int as 0
     define b_depth: Int as 0
+    define c_depth: Int as 0
+    define a_depth: Int as 0
     define cur_start: Int as start_pos
     for i from start_pos to end_pos - 1:
-        define val: String as tokens[i].value
-        if val == "(":
-            set p_depth to p_depth + 1
-        else if val == ")":
-            set p_depth to p_depth - 1
-        else if val == "[":
-            set b_depth to b_depth + 1
-        else if val == "]":
-            set b_depth to b_depth - 1
-        else if val == "," and p_depth == 0 and b_depth == 0:
-            if i > cur_start:
-                define item_node: Node as parse_single_record_init(tokens, cur_start, i)
-                append item_node to result
-            set cur_start to i + 1
+        if tokens[i].kind != "string":
+            define val: String as tokens[i].value
+            if val == "(":
+                set p_depth to p_depth + 1
+            else if val == ")":
+                set p_depth to p_depth - 1
+            else if val == "[":
+                set b_depth to b_depth + 1
+            else if val == "]":
+                set b_depth to b_depth - 1
+            else if val == "{":
+                set c_depth to c_depth + 1
+            else if val == "}":
+                set c_depth to c_depth - 1
+            else if val == "<" and (a_depth > 0 or (i > start_pos and (tokens[i - 1].value == "List" or tokens[i - 1].value == "Set" or tokens[i - 1].value == "Map" or tokens[i - 1].value == "Optional"))):
+                set a_depth to a_depth + 1
+            else if val == ">" and a_depth > 0:
+                set a_depth to a_depth - 1
+            else if val == "," and p_depth == 0 and b_depth == 0 and c_depth == 0 and a_depth == 0:
+                if i > cur_start:
+                    define item_node: Node as parse_single_record_init(tokens, cur_start, i)
+                    append item_node to result
+                set cur_start to i + 1
     if cur_start < end_pos:
         define item_node: Node as parse_single_record_init(tokens, cur_start, end_pos)
         append item_node to result
@@ -341,6 +441,16 @@ function parse_postfix_operand(tokens: List<Token>, start_pos: Int, end_pos: Int
             set cur_pos to r_bracket + 1
         else:
             set cur_pos to cur_pos + 1
+    else if tok.value == "{":
+        define offset: Int as cur_pos - base_pos
+        if offset >= 0 and offset < length of paren_map and paren_map[offset] != -1:
+            define r_brace: Int as paren_map[offset]
+            define map_res: ParseExprResult as parse_map_entries(tokens, cur_pos + 1, r_brace, tok.line)
+            set prim_node to map_res.node
+            set cur_pos to r_brace + 1
+        else:
+            set prim_node to make_opaque("{", tok.line)
+            set cur_pos to cur_pos + 1
     else if tok.value == "empty":
         define emp_res: ParseExprResult as parse_empty_collection(tokens, cur_pos, end_pos)
         set prim_node to emp_res.node
@@ -371,8 +481,14 @@ function parse_postfix_operand(tokens: List<Token>, start_pos: Int, end_pos: Int
                 define idx_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, r_bracket)
                 define ch_list: List<Node> as empty List<Node>
                 append idx_res.node to ch_list
-                set prim_node to make_node("index", "", ptok.line, optional prim_node, ch_list)
                 set cur_pos to r_bracket + 1
+                if cur_pos + 1 < end_pos and tokens[cur_pos].kind != "string" and tokens[cur_pos].value == "default":
+                    define def_res: ParseExprResult as parse_postfix_operand(tokens, cur_pos + 1, end_pos, paren_map, base_pos)
+                    append def_res.node to ch_list
+                    set prim_node to make_node("map_get_default", "", ptok.line, optional prim_node, ch_list)
+                    set cur_pos to def_res.next_pos
+                else:
+                    set prim_node to make_node("index", "", ptok.line, optional prim_node, ch_list)
             else:
                 break
         else if ptok.value == ".":
@@ -425,6 +541,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
 
     define p_stack: List<Int> as empty List<Int>
     define b_stack: List<Int> as empty List<Int>
+    define c_stack: List<Int> as empty List<Int>
     for i from pos to end_pos - 1:
         define v: String as tokens[i].value
         if v == "(":
@@ -440,6 +557,13 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
             if length of b_stack > 0:
                 define open_off: Int as b_stack[length of b_stack - 1]
                 remove last item from b_stack
+                set paren_map[open_off] to i
+        else if v == "{":
+            append (i - pos) to c_stack
+        else if v == "}":
+            if length of c_stack > 0:
+                define open_off: Int as c_stack[length of c_stack - 1]
+                remove last item from c_stack
                 set paren_map[open_off] to i
 
     define node_stack: List<Node> as empty List<Node>
@@ -511,6 +635,16 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     set cur_pos to r_bracket + 1
                 else:
                     set cur_pos to cur_pos + 1
+            else if tok.value == "{":
+                define offset: Int as cur_pos - pos
+                if offset >= 0 and offset < length of paren_map and paren_map[offset] != -1:
+                    define r_brace: Int as paren_map[offset]
+                    define map_res: ParseExprResult as parse_map_entries(tokens, cur_pos + 1, r_brace, tok.line)
+                    set prim_node to map_res.node
+                    set cur_pos to r_brace + 1
+                else:
+                    set prim_node to make_opaque("{", tok.line)
+                    set cur_pos to cur_pos + 1
             else if tok.value == "empty":
                 define emp_res: ParseExprResult as parse_empty_collection(tokens, cur_pos, end_pos)
                 set prim_node to emp_res.node
@@ -563,7 +697,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                             set scan_b to paren_map[b_off] + 1
                         else:
                             define bv: String as tokens[scan_b].value
-                            if bv == "==" or bv == "!=" or bv == "<" or bv == ">" or bv == "<=" or bv == ">=" or bv == "contains" or bv == "is" or bv == "and" or bv == "or":
+                            if bv == "==" or bv == "!=" or bv == "<" or bv == ">" or bv == "<=" or bv == ">=" or bv == "contains" or bv == "has" or bv == "is" or bv == "and" or bv == "or":
                                 set b_end to scan_b
                                 break
                             if bv == "starts" and scan_b + 1 < end_pos and tokens[scan_b + 1].value == "with":
@@ -614,7 +748,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                             else:
                                 if tokens[scan_f].value == "file" and file_pos == -1:
                                     set file_pos to scan_f
-                                else if tokens[scan_f].value == "or" and or_pos == -1:
+                                else if tokens[scan_f].value == "or" and scan_f + 1 < end_pos and tokens[scan_f + 1].value == "else" and or_pos == -1:
                                     set or_pos to scan_f
                                 set scan_f to scan_f + 1
                         if file_pos != -1 and or_pos != -1 and file_pos < or_pos:
@@ -630,34 +764,49 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                             set cur_pos to d_res.next_pos
                     else if cur_pos + 2 < end_pos and tokens[cur_pos + 2].value == "file":
                         define as_pos: Int as -1
-                        define or_pos: Int as -1
                         define scan_a: Int as cur_pos + 3
                         while scan_a < end_pos:
                             define s_off: Int as scan_a - pos
                             if s_off >= 0 and s_off < length of paren_map and paren_map[s_off] != -1:
                                 set scan_a to paren_map[s_off] + 1
                             else:
-                                if tokens[scan_a].value == "as" and as_pos == -1:
+                                if tokens[scan_a].value == "as":
                                     set as_pos to scan_a
-                                else if tokens[scan_a].value == "or" and or_pos == -1:
-                                    set or_pos to scan_a
+                                    break
                                 set scan_a to scan_a + 1
-                        if as_pos != -1 and or_pos != -1 and as_pos < or_pos:
+                        if as_pos != -1:
                             define p_res: ParseExprResult as parse_expr(tokens, cur_pos + 3, as_pos)
-                            define t_str: String as type_tokens_to_string(tokens, as_pos + 1, or_pos)
-                            define d_res: ParseExprResult as parse_postfix_operand(tokens, or_pos + 2, end_pos, paren_map, pos)
+                            define type_end: Int as -1
+                            if as_pos + 2 < end_pos and tokens[as_pos + 2].value == "<":
+                                define adepth: Int as 0
+                                for ai from as_pos + 2 to end_pos - 1:
+                                    if tokens[ai].value == "<":
+                                        set adepth to adepth + 1
+                                    else if tokens[ai].value == ">":
+                                        set adepth to adepth - 1
+                                        if adepth == 0:
+                                            set type_end to ai + 1
+                                            break
+                            else if as_pos + 1 < end_pos:
+                                set type_end to as_pos + 2
+                            if type_end == -1:
+                                set type_end to end_pos
+                                if as_pos + 1 <= end_pos - 2:
+                                    for oi from as_pos + 1 to end_pos - 2:
+                                        if tokens[oi].value == "or" and tokens[oi + 1].value == "else":
+                                            set type_end to oi
+                                            break
+                            define t_str: String as type_tokens_to_string(tokens, as_pos + 1, type_end)
                             define ch_list: List<Node> as empty List<Node>
                             append p_res.node to ch_list
-                            append d_res.node to ch_list
-                            set prim_node to make_block("builtin", "read_json_file: " + t_str, tok.line, ch_list)
-                            set cur_pos to d_res.next_pos
-                        else if as_pos != -1:
-                            define p_res: ParseExprResult as parse_expr(tokens, cur_pos + 3, as_pos)
-                            define t_str: String as type_tokens_to_string(tokens, as_pos + 1, end_pos)
-                            define ch_list: List<Node> as empty List<Node>
-                            append p_res.node to ch_list
-                            set prim_node to make_block("builtin", "read_json_file: " + t_str, tok.line, ch_list)
-                            set cur_pos to end_pos
+                            if type_end + 1 < end_pos and tokens[type_end].value == "or" and tokens[type_end + 1].value == "else":
+                                define d_res: ParseExprResult as parse_postfix_operand(tokens, type_end + 2, end_pos, paren_map, pos)
+                                append d_res.node to ch_list
+                                set prim_node to make_block("builtin", "read_json_file: " + t_str, tok.line, ch_list)
+                                set cur_pos to d_res.next_pos
+                            else:
+                                set prim_node to make_block("builtin", "read_json_file: " + t_str, tok.line, ch_list)
+                                set cur_pos to type_end
                 else if cur_pos + 1 < end_pos:
                     define type_val: String as tokens[cur_pos + 1].value
                     set prim_node to make_leaf("builtin", "read " + type_val, tok.line)
@@ -684,7 +833,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                             set scan_s to paren_map[s_off] + 1
                         else:
                             define sv: String as tokens[scan_s].value
-                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "is" or sv == "and" or sv == "or":
+                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "has" or sv == "is" or sv == "and" or sv == "or":
                                 set sep_end to scan_s
                                 break
                             if sv == "starts" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
@@ -722,7 +871,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                             set scan_s to paren_map[s_off] + 1
                         else:
                             define sv: String as tokens[scan_s].value
-                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "is" or sv == "and" or sv == "or":
+                            if sv == "==" or sv == "!=" or sv == "<" or sv == ">" or sv == "<=" or sv == ">=" or sv == "contains" or sv == "has" or sv == "is" or sv == "and" or sv == "or":
                                 set sep_end to scan_s
                                 break
                             if sv == "starts" and scan_s + 1 < end_pos and tokens[scan_s + 1].value == "with":
@@ -813,8 +962,14 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                         define idx_res: ParseExprResult as parse_expr(tokens, cur_pos + 1, r_bracket)
                         define ch_list: List<Node> as empty List<Node>
                         append idx_res.node to ch_list
-                        set prim_node to make_node("index", "", ptok.line, optional prim_node, ch_list)
                         set cur_pos to r_bracket + 1
+                        if cur_pos + 1 < end_pos and tokens[cur_pos].kind != "string" and tokens[cur_pos].value == "default":
+                            define def_res: ParseExprResult as parse_postfix_operand(tokens, cur_pos + 1, end_pos, paren_map, pos)
+                            append def_res.node to ch_list
+                            set prim_node to make_node("map_get_default", "", ptok.line, optional prim_node, ch_list)
+                            set cur_pos to def_res.next_pos
+                        else:
+                            set prim_node to make_node("index", "", ptok.line, optional prim_node, ch_list)
                     else:
                         break
                 else if ptok.value == ".":
@@ -942,6 +1097,13 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     set op_str to tok.value
                     set op_prec to 3
                     set op_len to 1
+                else if tok.kind != "string" and tok.value == "has":
+                    set op_str to "has key"
+                    set op_prec to 3
+                    if cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "key":
+                        set op_len to 2
+                    else:
+                        set op_len to 1
                 else if (tok.value == "starts" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "with") or (tok.value == "ends" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "with"):
                     if tok.value == "starts":
                         set op_str to "starts with"

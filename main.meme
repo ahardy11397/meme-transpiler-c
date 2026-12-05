@@ -4,20 +4,6 @@ use stmt
 use checker
 use cgen
 
-function module_basename(mod: String) -> String:
-    define last_slash: Int as -1
-    define l: Int as length of string mod
-    for i from 0 to l - 1:
-        if char at i of mod == "/":
-            set last_slash to i
-    define name: String as mod
-    if last_slash != -1 and last_slash + 1 < l:
-        set name to slice mod from last_slash + 1 to l
-    if name ends with ".meme":
-        define nl: Int as length of string name
-        return slice name from 0 to nl - 5
-    return name
-
 function print_usage() -> Void:
     print "Usage: transpile <file.meme> -o <out.c>"
     print "       check <file.meme> [more.meme ...]"
@@ -81,28 +67,7 @@ else if cmd == "transpile":
         exit with code 1
 
     if out_path != "":
-        define written_paths: List<String> as [normalize_file_path(out_path)]
         write file out_path with t_res.c_source
-        define out_dir: String as get_parent_dir(out_path)
-        define src_dir: String as get_parent_dir(file_path)
-        for each mod in t_res.used_modules:
-            define mod_meme: String as mod
-            if not (mod ends with ".meme"):
-                set mod_meme to resolve_module_path(src_dir, mod)
-            define base_name: String as module_basename(mod)
-            define mod_c: String as out_dir + "/" + base_name + ".c"
-            define norm_mod_c: String as normalize_file_path(mod_c)
-            for each wp in written_paths:
-                if wp == norm_mod_c:
-                    print "transpile: output path collision: " + mod_c
-                    exit with code 1
-            append norm_mod_c to written_paths
-            define mod_res: TranspileResult as transpile_file_to_result(mod_meme)
-            if length of string mod_res.error > 0:
-                define m_err: String as "transpile: " + mod_res.error + " (line " + text of mod_res.error_line + ")"
-                print m_err
-                exit with code 1
-            write file mod_c with mod_res.c_source
     else:
         print t_res.c_source
 

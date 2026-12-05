@@ -5,10 +5,11 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
 TRANSPILER_BIN="${TRANSPILER_BIN:-$REPO_DIR/transpiler_c_bin}"
+MEME_BIN="${MEME_BIN:-/mnt/ssd/projects/meme/.venv/bin/meme}"
 
 if [ ! -f "$TRANSPILER_BIN" ]; then
     echo "$TRANSPILER_BIN not found; building..."
-    uv run --project /mnt/ssd/projects/meme meme build main.meme -o "$TRANSPILER_BIN"
+    "$MEME_BIN" build main.meme -o "$TRANSPILER_BIN"
 fi
 
 TMP_DIR=$(mktemp -d -t meme_oracle_XXXXXX)
@@ -25,38 +26,35 @@ run_oracle_case() {
 
     echo -n "Running oracle test: $name ... "
 
+    rm -rf "$TMP_DIR/ref" "$TMP_DIR/nat"
+    mkdir -p "$TMP_DIR/ref" "$TMP_DIR/nat"
+
     # 1. Reference compile & build
-    uv run --project /mnt/ssd/projects/meme meme compile "$source_file" --provider heuristic --target c -o "$TMP_DIR/a.c"
-    gcc -O2 "$TMP_DIR/a.c" -lm -o "$TMP_DIR/a"
+    "$MEME_BIN" compile "$source_file" --provider heuristic --target c -o "$TMP_DIR/ref/a.c"
+    gcc -O2 "$TMP_DIR/ref/a.c" -lm -o "$TMP_DIR/ref/a"
 
     # 2. Transpiler compile & build
-    "$TRANSPILER_BIN" transpile "$source_file" -o "$TMP_DIR/b.c"
-    gcc -O2 "$TMP_DIR/b.c" -lm -o "$TMP_DIR/b"
+    "$TRANSPILER_BIN" transpile "$source_file" -o "$TMP_DIR/nat/b.c"
+    gcc -O2 "$TMP_DIR/nat/b.c" -lm -o "$TMP_DIR/nat/b"
 
-    # 3. Execute reference in TMP_DIR
+    # 3. Execute reference in isolated ref subdir
     set +e
     if [ ${#argv[@]} -gt 0 ]; then
-        (cd "$TMP_DIR" && ./a "${argv[@]}") > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        (cd "$TMP_DIR/ref" && ./a "${argv[@]}") > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
         local a_code=$?
     else
-        (cd "$TMP_DIR" && ./a) > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        (cd "$TMP_DIR/ref" && ./a) > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
         local a_code=$?
     fi
 
-    # Clean up any leftover json files from test
-    rm -f "$TMP_DIR/tmp_profile.json" "$TMP_DIR/tmp_order_540.json" tmp_profile.json tmp_order_540.json
-
-    # 4. Execute transpiled binary in TMP_DIR
+    # 4. Execute transpiled binary in isolated nat subdir
     if [ ${#argv[@]} -gt 0 ]; then
-        (cd "$TMP_DIR" && ./b "${argv[@]}") > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        (cd "$TMP_DIR/nat" && ./b "${argv[@]}") > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
         local b_code=$?
     else
-        (cd "$TMP_DIR" && ./b) > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        (cd "$TMP_DIR/nat" && ./b) > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
         local b_code=$?
     fi
-
-    # Clean up any leftover json files from test
-    rm -f "$TMP_DIR/tmp_profile.json" "$TMP_DIR/tmp_order_540.json" tmp_profile.json tmp_order_540.json
     set -e
 
     # 5. Compare stdout
@@ -142,7 +140,54 @@ run_negative_check_case "batch_c1_record_opaque" "$REPO_DIR/tests/fixtures/batch
 run_negative_check_case "batch_c1_list_contains" "$REPO_DIR/tests/fixtures/batch_c1_list_contains.meme"
 run_negative_check_case "batch_c1_or_else_non_opt" "$REPO_DIR/tests/fixtures/batch_c1_or_else_non_opt.meme"
 
-# 11. Security audit regressions (injection rejection, JSON bounds, symlink refusal)
+# 11. Batch C2 canonical examples & oracle/negative cases
+run_oracle_case "505_rbac_policy_lookup" "/mnt/ssd/projects/meme/examples/advanced/505_rbac_policy_lookup.meme"
+run_oracle_case "513_typed_json_ingestion" "/mnt/ssd/projects/meme/examples/advanced/513_typed_json_ingestion.meme"
+run_oracle_case "516_map_iteration_and_indexed_loops" "/mnt/ssd/projects/meme/examples/advanced/516_map_iteration_and_indexed_loops.meme"
+run_oracle_case "518_switch_match" "/mnt/ssd/projects/meme/examples/advanced/518_switch_match.meme"
+run_oracle_case "528_json_roundtrip" "/mnt/ssd/projects/meme/examples/advanced/528_json_roundtrip.meme"
+run_oracle_case "531_sets" "/mnt/ssd/projects/meme/examples/advanced/531_sets.meme"
+run_oracle_case "537_records_with_collections" "/mnt/ssd/projects/meme/examples/advanced/537_records_with_collections.meme"
+run_oracle_case "306_filter_slow_requests" "/mnt/ssd/projects/meme/examples/cs104/306_filter_slow_requests.meme"
+run_oracle_case "361_report_select_top_n" "/mnt/ssd/projects/meme/examples/cs104/361_report_select_top_n.meme"
+run_oracle_case "batch_c2_maps" "$REPO_DIR/tests/fixtures/batch_c2_maps.meme"
+run_oracle_case "batch_c2_map_missing_key" "$REPO_DIR/tests/fixtures/batch_c2_map_missing_key.meme"
+run_oracle_case "batch_c2_json_opt" "$REPO_DIR/tests/fixtures/batch_c2_json_opt.meme"
+run_oracle_case "batch_c2_sort_filter" "$REPO_DIR/tests/fixtures/batch_c2_sort_filter.meme"
+run_oracle_case "batch_c2_match" "$REPO_DIR/tests/fixtures/batch_c2_match.meme"
+run_negative_check_case "batch_c2_empty_map_err" "$REPO_DIR/tests/fixtures/batch_c2_empty_map_err.meme"
+run_negative_check_case "batch_c2_set_lit_err" "$REPO_DIR/tests/fixtures/batch_c2_set_lit_err.meme"
+run_negative_check_case "batch_c2_match_dup_err" "$REPO_DIR/tests/fixtures/batch_c2_match_dup_err.meme"
+run_negative_check_case "batch_c2_match_nonlit_err" "$REPO_DIR/tests/fixtures/batch_c2_match_nonlit_err.meme"
+run_negative_check_case "batch_c2_match_noreturn_err" "$REPO_DIR/tests/fixtures/batch_c2_match_noreturn_err.meme"
+run_negative_check_case "batch_c2_filter_nonbool_err" "$REPO_DIR/tests/fixtures/batch_c2_filter_nonbool_err.meme"
+run_negative_check_case "batch_c2_sort_nonlist_err" "$REPO_DIR/tests/fixtures/batch_c2_sort_nonlist_err.meme"
+run_oracle_case "batch_c2_review_oracle" "$REPO_DIR/tests/fixtures/batch_c2_review_oracle.meme"
+run_negative_check_case "batch_c2_json_map_bool_err" "$REPO_DIR/tests/fixtures/batch_c2_json_map_bool_err.meme"
+
+echo -n "Running native regression test: batch_c2_review_native ... "
+"$TRANSPILER_BIN" transpile "$REPO_DIR/tests/fixtures/batch_c2_review_native.meme" -o "$TMP_DIR/rev_nat.c"
+gcc -O2 "$TMP_DIR/rev_nat.c" -lm -o "$TMP_DIR/rev_nat"
+"$TMP_DIR/rev_nat" > "$TMP_DIR/rev_nat.out"
+cat > "$TMP_DIR/rev_nat.exp" <<'EOF'
+[1, 2, 3]
+[1, 2]
+[]
+[]
+5
+9
+ok
+EOF
+if ! diff -u "$TMP_DIR/rev_nat.exp" "$TMP_DIR/rev_nat.out" > "$TMP_DIR/diff.log"; then
+    echo "FAILED (stdout mismatch)"
+    cat "$TMP_DIR/diff.log"
+    failed=$((failed + 1))
+else
+    echo "PASS"
+    passed=$((passed + 1))
+fi
+
+# 12. Security audit regressions (injection rejection, JSON bounds, symlink refusal)
 run_negative_check_case "security_read_json_inj" "$REPO_DIR/tests/fixtures/security_read_json_inj.meme"
 run_negative_check_case "security_empty_coll_inj" "$REPO_DIR/tests/fixtures/security_empty_coll_inj.meme"
 run_oracle_case "security_json_bounds" "$REPO_DIR/tests/fixtures/security_json_bounds.meme"

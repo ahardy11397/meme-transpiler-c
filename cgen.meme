@@ -32,6 +32,11 @@ record ModuleCollector:
     visited: List<String>
     order: List<String>
 
+record TypeCollectResult:
+    types: List<String>
+    symbols: List<VarSymbol>
+    json_recs: List<String>
+
 function collect_modules_step(mod_path: String, col: ModuleCollector) -> ModuleCollector:
     for each v in col.visited:
         if v == mod_path:
@@ -188,20 +193,13 @@ function get_indent(level: Int) -> String:
     return res
 
 function join_lines(lines: List<String>) -> String:
-    define res: String as ""
-    define n: Int as length of lines
-    for i from 0 to n - 1:
-        set res to res + lines[i] + "\n"
-    return res
+    if length of lines == 0:
+        return ""
+    define body: String as join lines with "\n"
+    return body + "\n"
 
 function join_comma(items: List<String>) -> String:
-    define res: String as ""
-    define n: Int as length of items
-    for i from 0 to n - 1:
-        if i > 0:
-            set res to res + ", "
-        set res to res + items[i]
-    return res
+    return join items with ", "
 
 
 function to_lower(s: String) -> String:
@@ -292,6 +290,7 @@ function emit_list_struct(el_t: String) -> List<String>:
     append "    " + c_elem + "* data;" to out
     append "    int64_t len;" to out
     append "    int64_t cap;" to out
+    append "    int64_t* rc;" to out
     append "} meme_list_" + m_type + ";" to out
     return out
 
@@ -303,6 +302,7 @@ function emit_list_proto(el_t: String) -> List<String>:
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_new(void);" to out
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_create(int64_t count, " + c_elem + " const* items);" to out
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_copy(meme_list_" + m_type + " l);" to out
+    append "static inline void _meme_list_" + m_type + "_detach(meme_list_" + m_type + "* l);" to out
     append "static inline void _meme_list_" + m_type + "_append(meme_list_" + m_type + "* l, " + c_elem + " val);" to out
     append "static inline void _meme_list_" + m_type + "_insert(meme_list_" + m_type + "* l, int64_t idx, " + c_elem + " val);" to out
     append "static inline " + c_elem + " _meme_list_" + m_type + "_get(meme_list_" + m_type + " l, int64_t idx);" to out
@@ -330,15 +330,24 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     else if el_t starts with "List<" and el_t ends with ">":
         define inner_m: String as mangle_type(element_type_of(el_t))
         set elem_eq to "_meme_list_" + inner_m + "_eq(a.data[i], b.data[i])"
+    else if el_t starts with "Map<" and el_t ends with ">":
+        define inner_m: String as mangle_type(map_key_type_of(el_t)) + "_" + mangle_type(map_val_type_of(el_t))
+        set elem_eq to "_meme_map_" + inner_m + "_eq(a.data[i], b.data[i])"
+    else if el_t starts with "Set<" and el_t ends with ">":
+        define inner_m: String as mangle_type(element_type_of(el_t))
+        set elem_eq to "_meme_set_" + inner_m + "_eq(a.data[i], b.data[i])"
     else if el_t starts with "Optional<" and el_t ends with ">":
         define inner_m: String as mangle_type(element_type_of(el_t))
         set elem_eq to "_meme_opt_" + inner_m + "_eq(a.data[i], b.data[i])"
     else:
         set elem_eq to "(a.data[i] == b.data[i])"
-    define copy_call: String as c_copy_expr("l.data[i]", el_t, records)
+    define detach_copy_call: String as c_copy_expr("l->data[i]", el_t, records)
+    define get_ret: String as "    return l.data[idx];"
+    if el_t starts with "List<" and el_t ends with ">":
+        set get_ret to "    return _meme_list_" + mangle_type(element_type_of(el_t)) + "_copy(l.data[idx]);"
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_new(void) {" to out
     append "    meme_list_" + m_type + " l;" to out
-    append "    l.data = NULL; l.len = 0; l.cap = 0;" to out
+    append "    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;" to out
     append "    return l;" to out
     append "}" to out
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_create(int64_t count, " + c_elem + " const* items) {" to out
@@ -346,35 +355,64 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "    l.len = count;" to out
     append "    l.cap = count > 0 ? count : 4;" to out
     append "    l.data = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * l.cap);" to out
+    append "    l.rc = (int64_t*)malloc(sizeof(int64_t));" to out
+    append "    if (!l.data || !l.rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "    *l.rc = 1;" to out
     append "    if (count > 0 && items) { memcpy(l.data, items, sizeof(" + c_elem + ") * count); }" to out
     append "    return l;" to out
     append "}" to out
     append "static inline meme_list_" + m_type + " _meme_list_" + m_type + "_copy(meme_list_" + m_type + " l) {" to out
-    append "    meme_list_" + m_type + " res;" to out
-    append "    res.len = l.len;" to out
-    append "    res.cap = l.len > 0 ? l.len : 4;" to out
-    append "    res.data = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * res.cap);" to out
-    if copy_call == "l.data[i]":
-        append "    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(" + c_elem + ") * l.len); }" to out
+    append "    if (l.rc) { (*l.rc)++; }" to out
+    append "    return l;" to out
+    append "}" to out
+    append "static inline void _meme_list_" + m_type + "_detach(meme_list_" + m_type + "* l) {" to out
+    append "    if (l->rc && *l->rc > 1) {" to out
+    append "        (*l->rc)--;" to out
+    append "        int64_t new_cap = l->len > 0 ? l->len : 4;" to out
+    append "        " + c_elem + "* nd = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * new_cap);" to out
+    append "        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));" to out
+    append "        if (!nd || !nrc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "        *nrc = 1;" to out
+    if detach_copy_call == "l->data[i]":
+        append "        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(" + c_elem + ") * l->len); }" to out
     else:
-        append "    if (l.len > 0 && l.data) {" to out
-        append "        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = " + copy_call + "; }" to out
-        append "    }" to out
-    append "    return res;" to out
+        append "        if (l->len > 0 && l->data) {" to out
+        append "            for (int64_t i = 0; i < l->len; ++i) { nd[i] = " + detach_copy_call + "; }" to out
+        append "        }" to out
+    append "        l->data = nd;" to out
+    append "        l->cap = new_cap;" to out
+    append "        l->rc = nrc;" to out
+    append "    } else if (!l->rc && l->data) {" to out
+    append "        l->rc = (int64_t*)malloc(sizeof(int64_t));" to out
+    append "        if (!l->rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "        *l->rc = 1;" to out
+    append "    }" to out
     append "}" to out
     append "static inline void _meme_list_" + m_type + "_append(meme_list_" + m_type + "* l, " + c_elem + " val) {" to out
+    append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    if (l->len >= l->cap) {" to out
     append "        l->cap = l->cap == 0 ? 4 : l->cap * 2;" to out
     append "        l->data = (" + c_elem + "*)realloc(l->data, sizeof(" + c_elem + ") * l->cap);" to out
+    append "        if (!l->rc) {" to out
+    append "            l->rc = (int64_t*)malloc(sizeof(int64_t));" to out
+    append "            if (!l->rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "            *l->rc = 1;" to out
+    append "        }" to out
     append "    }" to out
     append "    l->data[l->len++] = val;" to out
     append "}" to out
     append "static inline void _meme_list_" + m_type + "_insert(meme_list_" + m_type + "* l, int64_t idx, " + c_elem + " val) {" to out
+    append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    if (idx < 0) idx = 0;" to out
     append "    if (idx > l->len) idx = l->len;" to out
     append "    if (l->len >= l->cap) {" to out
     append "        l->cap = l->cap == 0 ? 4 : l->cap * 2;" to out
     append "        l->data = (" + c_elem + "*)realloc(l->data, sizeof(" + c_elem + ") * l->cap);" to out
+    append "        if (!l->rc) {" to out
+    append "            l->rc = (int64_t*)malloc(sizeof(int64_t));" to out
+    append "            if (!l->rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "            *l->rc = 1;" to out
+    append "        }" to out
     append "    }" to out
     append "    for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];" to out
     append "    l->data[idx] = val;" to out
@@ -385,13 +423,14 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "        printf(\"Error: list index out of range\\n\");" to out
     append "        exit(1);" to out
     append "    }" to out
-    append "    return l.data[idx];" to out
+    append get_ret to out
     append "}" to out
     append "static inline void _meme_list_" + m_type + "_set(meme_list_" + m_type + "* l, int64_t idx, " + c_elem + " val) {" to out
     append "    if (idx < 0 || idx >= l->len) {" to out
     append "        printf(\"Error: list index out of range\\n\");" to out
     append "        exit(1);" to out
     append "    }" to out
+    append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    l->data[idx] = val;" to out
     append "}" to out
     append "static inline void _meme_list_" + m_type + "_remove(meme_list_" + m_type + "* l, int64_t idx) {" to out
@@ -399,6 +438,7 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "        printf(\"Error: list index out of range\\n\");" to out
     append "        exit(1);" to out
     append "    }" to out
+    append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];" to out
     append "    l->len--;" to out
     append "}" to out
@@ -407,6 +447,7 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "        printf(\"Error: list index out of range\\n\");" to out
     append "        exit(1);" to out
     append "    }" to out
+    append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    l->len--;" to out
     append "}" to out
     append "static inline const char* _meme_fmt_list_" + m_type + "(meme_list_" + m_type + " l) {" to out
@@ -445,6 +486,7 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
         append "}" to out
         append "static inline void _meme_list_" + m_type + "_sort(meme_list_" + m_type + "* l, bool desc) {" to out
         append "    if (l->len <= 1) return;" to out
+        append "    _meme_list_" + m_type + "_detach(l);" to out
         append "    " + c_elem + "* temp = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * l->len);" to out
         append "    _meme_merge_sort_" + m_type + "(l->data, temp, 0, l->len - 1, desc);" to out
         append "    free(temp);" to out
@@ -463,10 +505,12 @@ function emit_set_struct(el_t: String) -> List<String>:
     append "} meme_set_" + m_type + ";" to out
     return out
 
-function emit_set_proto(el_t: String) -> List<String>:
+function emit_set_proto(el_t: String, records: List<RecordDef>) -> List<String>:
     define out: List<String> as empty List<String>
     define m_type: String as mangle_type(el_t)
     define c_elem: String as c_type(el_t)
+    if has_record(records, el_t):
+        append "static inline int _meme_set_cmp_" + m_type + "(" + c_elem + " a, " + c_elem + " b);" to out
     append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_new(void);" to out
     append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_copy(meme_set_" + m_type + " s);" to out
     append "static inline void _meme_set_" + m_type + "_add(meme_set_" + m_type + "* s, " + c_elem + " val);" to out
@@ -482,6 +526,28 @@ function emit_set_body(el_t: String, records: List<RecordDef>) -> List<String>:
     define c_elem: String as c_type(el_t)
     define fmt_call: String as fmt_function_name(el_t)
     define cmp_fn: String as "_cmp_" + el_t
+    if has_record(records, el_t):
+        set cmp_fn to "_meme_set_cmp_" + m_type
+        append "static inline int _meme_set_cmp_" + m_type + "(" + c_elem + " a, " + c_elem + " b) {" to out
+        define r_opt: Optional<RecordDef> as find_record(records, el_t)
+        if r_opt is not nothing:
+            define rec: RecordDef as value of r_opt
+            for each rf in rec.fields:
+                define f_id: String as c_ident(rf.name)
+                define ft: String as rf.field_type
+                if ft == "String":
+                    append "    { int _c = strcmp((a." + f_id + " ? a." + f_id + " : \"\"), (b." + f_id + " ? b." + f_id + " : \"\")); if (_c != 0) return _c; }" to out
+                else if ft == "Int" or ft == "Float" or ft == "Bool":
+                    append "    { if (a." + f_id + " != b." + f_id + ") return (a." + f_id + " > b." + f_id + ") - (a." + f_id + " < b." + f_id + "); }" to out
+                else if ft starts with "Optional<" and ft ends with ">":
+                    append "    { if (a." + f_id + ".present != b." + f_id + ".present) return a." + f_id + ".present ? 1 : -1; }" to out
+                    define iv_t: String as element_type_of(ft)
+                    if iv_t == "String":
+                        append "    { if (a." + f_id + ".present) { int _c = strcmp((a." + f_id + ".value ? a." + f_id + ".value : \"\"), (b." + f_id + ".value ? b." + f_id + ".value : \"\")); if (_c != 0) return _c; } }" to out
+                    else if iv_t == "Int" or iv_t == "Float" or iv_t == "Bool":
+                        append "    { if (a." + f_id + ".present && a." + f_id + ".value != b." + f_id + ".value) return (a." + f_id + ".value > b." + f_id + ".value) - (a." + f_id + ".value < b." + f_id + ".value); }" to out
+        append "    return 0;" to out
+        append "}" to out
     define elem_eq: String as ""
     if el_t == "String":
         set elem_eq to "(strcmp(a.data[i] ? a.data[i] : \"\", b.data[i] ? b.data[i] : \"\") == 0)"
@@ -607,6 +673,15 @@ function emit_map_body(k_t: String, v_t: String, records: List<RecordDef>) -> Li
     else if v_t starts with "List<" and v_t ends with ">":
         define inner_m: String as mangle_type(element_type_of(v_t))
         set val_eq to "_meme_list_" + inner_m + "_eq(a.data[i].value, b.data[i].value)"
+    else if v_t starts with "Map<" and v_t ends with ">":
+        define inner_m: String as mangle_type(map_key_type_of(v_t)) + "_" + mangle_type(map_val_type_of(v_t))
+        set val_eq to "_meme_map_" + inner_m + "_eq(a.data[i].value, b.data[i].value)"
+    else if v_t starts with "Set<" and v_t ends with ">":
+        define inner_m: String as mangle_type(element_type_of(v_t))
+        set val_eq to "_meme_set_" + inner_m + "_eq(a.data[i].value, b.data[i].value)"
+    else if v_t starts with "Optional<" and v_t ends with ">":
+        define inner_m: String as mangle_type(element_type_of(v_t))
+        set val_eq to "_meme_opt_" + inner_m + "_eq(a.data[i].value, b.data[i].value)"
     else:
         set val_eq to "(a.data[i].value == b.data[i].value)"
     define k_copy: String as c_copy_expr("m.data[i].key", k_t, records)
@@ -780,6 +855,15 @@ function emit_opt_body(inner: String, records: List<RecordDef>) -> List<String>:
         else if inner starts with "List<" and inner ends with ">":
             define sub_m: String as mangle_type(element_type_of(inner))
             set val_eq to "_meme_list_" + sub_m + "_eq(a.value, b.value)"
+        else if inner starts with "Set<" and inner ends with ">":
+            define sub_m: String as mangle_type(element_type_of(inner))
+            set val_eq to "_meme_set_" + sub_m + "_eq(a.value, b.value)"
+        else if inner starts with "Map<" and inner ends with ">":
+            define sub_m: String as mangle_type(map_key_type_of(inner)) + "_" + mangle_type(map_val_type_of(inner))
+            set val_eq to "_meme_map_" + sub_m + "_eq(a.value, b.value)"
+        else if inner starts with "Optional<" and inner ends with ">":
+            define sub_m: String as mangle_type(element_type_of(inner))
+            set val_eq to "_meme_opt_" + sub_m + "_eq(a.value, b.value)"
         else:
             set val_eq to "(a.value == b.value)"
         append "static inline meme_opt_" + m_type + " _meme_opt_" + m_type + "_some(" + c_inner + " val) {" to out
@@ -1115,6 +1199,82 @@ function emit_c_json_record_reader(r: RecordDef, records: List<RecordDef>) -> Li
     append "" to out
     return out
 
+function emit_c_json_val(val_expr: String, ft: String, pad: String, records: List<RecordDef>, depth: Int) -> List<String>:
+    define out: List<String> as empty List<String>
+    if ft == "Int":
+        append pad + "{" to out
+        append pad + "    char buf[32];" to out
+        append pad + "    snprintf(buf, sizeof(buf), \"%lld\", (long long)(" + val_expr + "));" to out
+        append pad + "    _meme_sb_append(&sb, buf);" to out
+        append pad + "}" to out
+    else if ft == "Float":
+        append pad + "{" to out
+        append pad + "    char* f_str = _meme_format_json_float(" + val_expr + ");" to out
+        append pad + "    _meme_sb_append(&sb, f_str);" to out
+        append pad + "    free(f_str);" to out
+        append pad + "}" to out
+    else if ft == "String":
+        append pad + "{" to out
+        append pad + "    char* s_str = _meme_escape_json_str(" + val_expr + ");" to out
+        append pad + "    _meme_sb_append(&sb, s_str);" to out
+        append pad + "    free(s_str);" to out
+        append pad + "}" to out
+    else if ft == "Bool":
+        append pad + "_meme_sb_append(&sb, (" + val_expr + ") ? \"true\" : \"false\");" to out
+    else if ft starts with "Optional<" and ft ends with ">":
+        define inner: String as element_type_of(ft)
+        if has_record(records, inner):
+            append pad + "if (!(" + val_expr + ").present || (" + val_expr + ").value == NULL) {" to out
+            append pad + "    _meme_sb_append(&sb, \"null\");" to out
+            append pad + "} else {" to out
+            for each il in emit_c_json_val("*(" + val_expr + ").value", inner, pad + "    ", records, depth + 1):
+                append il to out
+            append pad + "}" to out
+        else:
+            append pad + "if (!(" + val_expr + ").present) {" to out
+            append pad + "    _meme_sb_append(&sb, \"null\");" to out
+            append pad + "} else {" to out
+            for each il in emit_c_json_val("(" + val_expr + ").value", inner, pad + "    ", records, depth + 1):
+                append il to out
+            append pad + "}" to out
+    else if (ft starts with "List<" or ft starts with "Set<") and ft ends with ">":
+        define el_t: String as element_type_of(ft)
+        define idx_v: String as "_i_" + text of depth
+        append pad + "{" to out
+        append pad + "    _meme_sb_append_char(&sb, '[');" to out
+        append pad + "    for (int64_t " + idx_v + " = 0; " + idx_v + " < (" + val_expr + ").len; ++" + idx_v + ") {" to out
+        append pad + "        if (" + idx_v + " > 0) _meme_sb_append_char(&sb, ',');" to out
+        for each el_l in emit_c_json_val("(" + val_expr + ").data[" + idx_v + "]", el_t, pad + "        ", records, depth + 1):
+            append el_l to out
+        append pad + "    }" to out
+        append pad + "    _meme_sb_append_char(&sb, ']');" to out
+        append pad + "}" to out
+    else if ft starts with "Map<" and ft ends with ">":
+        define kt: String as map_key_type_of(ft)
+        define vt: String as map_val_type_of(ft)
+        define idx_v: String as "_i_" + text of depth
+        append pad + "{" to out
+        append pad + "    _meme_sb_append_char(&sb, '{');" to out
+        append pad + "    for (int64_t " + idx_v + " = 0; " + idx_v + " < (" + val_expr + ").len; ++" + idx_v + ") {" to out
+        append pad + "        if (" + idx_v + " > 0) _meme_sb_append_char(&sb, ',');" to out
+        if kt == "Int":
+            append pad + "        char _kbuf[32]; snprintf(_kbuf, sizeof(_kbuf), \"\\\"%lld\\\"\", (long long)((" + val_expr + ").data[" + idx_v + "].key)); _meme_sb_append(&sb, _kbuf);" to out
+        else:
+            append pad + "        char* _k_esc = _meme_escape_json_str((" + val_expr + ").data[" + idx_v + "].key); _meme_sb_append(&sb, _k_esc); free(_k_esc);" to out
+        append pad + "        _meme_sb_append_char(&sb, ':');" to out
+        for each vl in emit_c_json_val("(" + val_expr + ").data[" + idx_v + "].value", vt, pad + "        ", records, depth + 1):
+            append vl to out
+        append pad + "    }" to out
+        append pad + "    _meme_sb_append_char(&sb, '}');" to out
+        append pad + "}" to out
+    else if has_record(records, ft):
+        append pad + "{" to out
+        append pad + "    char* _r_str = _meme_serialize_json_record_" + c_ident(ft) + "(" + val_expr + ");" to out
+        append pad + "    _meme_sb_append(&sb, _r_str);" to out
+        append pad + "    free(_r_str);" to out
+        append pad + "}" to out
+    return out
+
 function emit_c_json_record_writer(r: RecordDef, records: List<RecordDef>) -> List<String>:
     define out: List<String> as empty List<String>
     define ident: String as c_ident(r.name)
@@ -1129,81 +1289,8 @@ function emit_c_json_record_writer(r: RecordDef, records: List<RecordDef>) -> Li
         if i > 0:
             append "    _meme_sb_append_char(&sb, ',');" to out
         append "    _meme_sb_append(&sb, " + escape_c_str("\"" + f.name + "\":") + ");" to out
-        if ft == "Int":
-            append "    {" to out
-            append "        char buf[32];" to out
-            append "        snprintf(buf, sizeof(buf), \"%lld\", (long long)(rec." + f_id + "));" to out
-            append "        _meme_sb_append(&sb, buf);" to out
-            append "    }" to out
-        else if ft == "Float":
-            append "    {" to out
-            append "        char* f_str = _meme_format_json_float(rec." + f_id + ");" to out
-            append "        _meme_sb_append(&sb, f_str);" to out
-            append "        free(f_str);" to out
-            append "    }" to out
-        else if ft == "String":
-            append "    {" to out
-            append "        char* s_str = _meme_escape_json_str(rec." + f_id + ");" to out
-            append "        _meme_sb_append(&sb, s_str);" to out
-            append "        free(s_str);" to out
-            append "    }" to out
-        else if ft == "Bool":
-            append "    _meme_sb_append(&sb, (rec." + f_id + ") ? \"true\" : \"false\");" to out
-        else if ft starts with "List<" and ft ends with ">":
-            define el_t: String as element_type_of(ft)
-            append "    {" to out
-            append "        _meme_sb_append_char(&sb, '[');" to out
-            append "        for (int64_t _i = 0; _i < rec." + f_id + ".len; ++_i) {" to out
-            append "            if (_i > 0) _meme_sb_append_char(&sb, ',');" to out
-            if el_t == "Int":
-                append "            char buf[32]; snprintf(buf, sizeof(buf), \"%lld\", (long long)(rec." + f_id + ".data[_i])); _meme_sb_append(&sb, buf);" to out
-            else if el_t == "String":
-                append "            char* s_str = _meme_escape_json_str(rec." + f_id + ".data[_i]); _meme_sb_append(&sb, s_str); free(s_str);" to out
-            else if has_record(records, el_t):
-                append "            char* r_str = _meme_serialize_json_record_" + c_ident(el_t) + "(rec." + f_id + ".data[_i]); _meme_sb_append(&sb, r_str); free(r_str);" to out
-            append "        }" to out
-            append "        _meme_sb_append_char(&sb, ']');" to out
-            append "    }" to out
-        else if ft starts with "Set<" and ft ends with ">":
-            define el_t: String as element_type_of(ft)
-            append "    {" to out
-            append "        _meme_sb_append_char(&sb, '[');" to out
-            append "        for (int64_t _i = 0; _i < rec." + f_id + ".len; ++_i) {" to out
-            append "            if (_i > 0) _meme_sb_append_char(&sb, ',');" to out
-            if el_t == "String":
-                append "            char* s_str = _meme_escape_json_str(rec." + f_id + ".data[_i]); _meme_sb_append(&sb, s_str); free(s_str);" to out
-            else if el_t == "Int":
-                append "            char buf[32]; snprintf(buf, sizeof(buf), \"%lld\", (long long)(rec." + f_id + ".data[_i])); _meme_sb_append(&sb, buf);" to out
-            append "        }" to out
-            append "        _meme_sb_append_char(&sb, ']');" to out
-            append "    }" to out
-        else if ft starts with "Map<" and ft ends with ">":
-            define kt: String as map_key_type_of(ft)
-            define vt: String as map_val_type_of(ft)
-            append "    {" to out
-            append "        _meme_sb_append_char(&sb, '{');" to out
-            append "        for (int64_t _i = 0; _i < rec." + f_id + ".len; ++_i) {" to out
-            append "            if (_i > 0) _meme_sb_append_char(&sb, ',');" to out
-            if kt == "Int":
-                append "            char _kbuf[32]; snprintf(_kbuf, sizeof(_kbuf), \"\\\"%lld\\\"\", (long long)(rec." + f_id + ".data[_i].key)); _meme_sb_append(&sb, _kbuf);" to out
-            else:
-                append "            char* _k_esc = _meme_escape_json_str(rec." + f_id + ".data[_i].key); _meme_sb_append(&sb, _k_esc); free(_k_esc);" to out
-            append "            _meme_sb_append_char(&sb, ':');" to out
-            if vt == "String":
-                append "            char* _v_esc = _meme_escape_json_str(rec." + f_id + ".data[_i].value); _meme_sb_append(&sb, _v_esc); free(_v_esc);" to out
-            else if vt == "Int":
-                append "            char _vbuf[32]; snprintf(_vbuf, sizeof(_vbuf), \"%lld\", (long long)(rec." + f_id + ".data[_i].value)); _meme_sb_append(&sb, _vbuf);" to out
-            else if has_record(records, vt):
-                append "            char* _r_esc = _meme_serialize_json_record_" + c_ident(vt) + "(rec." + f_id + ".data[_i].value); _meme_sb_append(&sb, _r_esc); free(_r_esc);" to out
-            append "        }" to out
-            append "        _meme_sb_append_char(&sb, '}');" to out
-            append "    }" to out
-        else if has_record(records, ft):
-            append "    {" to out
-            append "        char* _r_str = _meme_serialize_json_record_" + c_ident(ft) + "(rec." + f_id + ");" to out
-            append "        _meme_sb_append(&sb, _r_str);" to out
-            append "        free(_r_str);" to out
-            append "    }" to out
+        for each fl in emit_c_json_val("rec." + f_id, ft, "    ", records, 0):
+            append fl to out
     append "    _meme_sb_append_char(&sb, '}');" to out
     append "    return sb.data;" to out
     append "}" to out
@@ -1221,6 +1308,117 @@ function emit_c_json_record_writer(r: RecordDef, records: List<RecordDef>) -> Li
     append "    return sb.data;" to out
     append "}" to out
     append "" to out
+    return out
+
+
+function emit_c_json_list_opt_helpers(all_types: List<String>) -> List<String>:
+    define out: List<String> as empty List<String>
+    for each t in all_types:
+        if t == "Optional<List<Int>>":
+            append "static inline meme_opt_List_Int _meme_read_json_list_int_opt(const char* path) {" to out
+            append "    _MemeJV* root = _meme_read_json_file(path);" to out
+            append "    if (!root || root->kind != _MEME_J_ARR) {" to out
+            append "        _meme_free_jv(root);" to out
+            append "        return (meme_opt_List_Int){0};" to out
+            append "    }" to out
+            append "    meme_list_Int list = _meme_list_Int_new();" to out
+            append "    for (size_t i = 0; i < root->arr_len; ++i) {" to out
+            append "        _MemeJV* it = root->arr[i];" to out
+            append "        if (!it || it->kind != _MEME_J_NUM || !it->is_int) {" to out
+            append "            free(list.data);" to out
+            append "            _meme_free_jv(root);" to out
+            append "            return (meme_opt_List_Int){0};" to out
+            append "        }" to out
+            append "        _meme_list_Int_append(&list, it->i_val);" to out
+            append "    }" to out
+            append "    _meme_free_jv(root);" to out
+            append "    return (meme_opt_List_Int){ .present = true, .value = list };" to out
+            append "}" to out
+            append "static inline meme_list_Int _meme_read_json_list_int_or(const char* path, meme_list_Int dflt) {" to out
+            append "    meme_opt_List_Int o = _meme_read_json_list_int_opt(path);" to out
+            append "    return o.present ? o.value : dflt;" to out
+            append "}" to out
+        else if t == "Optional<List<Float>>":
+            append "static inline meme_opt_List_Float _meme_read_json_list_float_opt(const char* path) {" to out
+            append "    _MemeJV* root = _meme_read_json_file(path);" to out
+            append "    if (!root || root->kind != _MEME_J_ARR) {" to out
+            append "        _meme_free_jv(root);" to out
+            append "        return (meme_opt_List_Float){0};" to out
+            append "    }" to out
+            append "    meme_list_Float list = _meme_list_Float_new();" to out
+            append "    for (size_t i = 0; i < root->arr_len; ++i) {" to out
+            append "        _MemeJV* it = root->arr[i];" to out
+            append "        if (!it || it->kind != _MEME_J_NUM) {" to out
+            append "            free(list.data);" to out
+            append "            _meme_free_jv(root);" to out
+            append "            return (meme_opt_List_Float){0};" to out
+            append "        }" to out
+            append "        _meme_list_Float_append(&list, it->num);" to out
+            append "    }" to out
+            append "    _meme_free_jv(root);" to out
+            append "    return (meme_opt_List_Float){ .present = true, .value = list };" to out
+            append "}" to out
+            append "static inline meme_list_Float _meme_read_json_list_float_or(const char* path, meme_list_Float dflt) {" to out
+            append "    meme_opt_List_Float o = _meme_read_json_list_float_opt(path);" to out
+            append "    return o.present ? o.value : dflt;" to out
+            append "}" to out
+        else if t == "Optional<List<String>>":
+            append "static inline meme_opt_List_String _meme_read_json_list_string_opt(const char* path) {" to out
+            append "    _MemeJV* root = _meme_read_json_file(path);" to out
+            append "    if (!root || root->kind != _MEME_J_ARR) {" to out
+            append "        _meme_free_jv(root);" to out
+            append "        return (meme_opt_List_String){0};" to out
+            append "    }" to out
+            append "    meme_list_String list = _meme_list_String_new();" to out
+            append "    for (size_t i = 0; i < root->arr_len; ++i) {" to out
+            append "        _MemeJV* it = root->arr[i];" to out
+            append "        if (!it || it->kind != _MEME_J_STR) {" to out
+            append "            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);" to out
+            append "            free(list.data);" to out
+            append "            _meme_free_jv(root);" to out
+            append "            return (meme_opt_List_String){0};" to out
+            append "        }" to out
+            append "        char* s = (char*)malloc(strlen(it->str) + 1);" to out
+            append "        if (!s) {" to out
+            append "            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);" to out
+            append "            free(list.data);" to out
+            append "            _meme_free_jv(root);" to out
+            append "            return (meme_opt_List_String){0};" to out
+            append "        }" to out
+            append "        strcpy(s, it->str);" to out
+            append "        _meme_list_String_append(&list, s);" to out
+            append "    }" to out
+            append "    _meme_free_jv(root);" to out
+            append "    return (meme_opt_List_String){ .present = true, .value = list };" to out
+            append "}" to out
+            append "static inline meme_list_String _meme_read_json_list_string_or(const char* path, meme_list_String dflt) {" to out
+            append "    meme_opt_List_String o = _meme_read_json_list_string_opt(path);" to out
+            append "    return o.present ? o.value : dflt;" to out
+            append "}" to out
+        else if t == "Optional<List<Bool>>":
+            append "static inline meme_opt_List_Bool _meme_read_json_list_bool_opt(const char* path) {" to out
+            append "    _MemeJV* root = _meme_read_json_file(path);" to out
+            append "    if (!root || root->kind != _MEME_J_ARR) {" to out
+            append "        _meme_free_jv(root);" to out
+            append "        return (meme_opt_List_Bool){0};" to out
+            append "    }" to out
+            append "    meme_list_Bool list = _meme_list_Bool_new();" to out
+            append "    for (size_t i = 0; i < root->arr_len; ++i) {" to out
+            append "        _MemeJV* it = root->arr[i];" to out
+            append "        if (!it || it->kind != _MEME_J_BOOL) {" to out
+            append "            free(list.data);" to out
+            append "            _meme_free_jv(root);" to out
+            append "            return (meme_opt_List_Bool){0};" to out
+            append "        }" to out
+            append "        _meme_list_Bool_append(&list, it->b);" to out
+            append "    }" to out
+            append "    _meme_free_jv(root);" to out
+            append "    return (meme_opt_List_Bool){ .present = true, .value = list };" to out
+            append "}" to out
+            append "static inline meme_list_Bool _meme_read_json_list_bool_or(const char* path, meme_list_Bool dflt) {" to out
+            append "    meme_opt_List_Bool o = _meme_read_json_list_bool_opt(path);" to out
+            append "    return o.present ? o.value : dflt;" to out
+            append "}" to out
     return out
 
 
@@ -1263,6 +1461,67 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
         if opt_t is not nothing:
             set inferred to value of opt_t
         return ExprResult(code=c_ident(expr.value), inferred_type=inferred, error="", error_line=0)
+
+    if ekind == "map":
+        define n_entries: Int as length of expr.children
+        if n_entries == 0:
+            return ExprResult(code="", inferred_type="unknown", error="cannot infer types of empty map literal", error_line=expr.line)
+        define k_t: String as "unknown"
+        define v_t: String as "unknown"
+        define k_codes: List<String> as empty List<String>
+        define v_codes: List<String> as empty List<String>
+        define v_is_id: List<Bool> as empty List<Bool>
+        for each entry in expr.children:
+            if length of entry.children >= 2:
+                define kr: ExprResult as transpile_expr(entry.children[0], symbols, records, functions)
+                if length of string kr.error > 0:
+                    return kr
+                define vr: ExprResult as transpile_expr(entry.children[1], symbols, records, functions)
+                if length of string vr.error > 0:
+                    return vr
+                if k_t == "unknown":
+                    set k_t to kr.inferred_type
+                if v_t == "unknown":
+                    set v_t to vr.inferred_type
+                append kr.code to k_codes
+                append vr.code to v_codes
+                append (entry.children[1].kind == "identifier") to v_is_id
+        define m_k: String as mangle_type(k_t)
+        define m_v: String as mangle_type(v_t)
+        define m_type: String as m_k + "_" + m_v
+        define pair_strs: List<String> as empty List<String>
+        for i from 0 to length of k_codes - 1:
+            define vc: String as v_codes[i]
+            if v_is_id[i]:
+                set vc to c_copy_expr(vc, v_t, records)
+            else if vc == "{0}" and v_t starts with "Optional<":
+                set vc to "(" + c_type(v_t) + "){0}"
+            append "{ " + k_codes[i] + ", " + vc + " }" to pair_strs
+        define code_str: String as "_meme_map_" + m_type + "_literal(" + text of (length of pair_strs) + "LL, (meme_entry_" + m_type + "[]){ " + join_comma(pair_strs) + " })"
+        return ExprResult(code=code_str, inferred_type="Map<" + k_t + ", " + v_t + ">", error="", error_line=0)
+
+    if ekind == "map_get_default":
+        if expr.child is nothing or length of expr.children < 2:
+            return ExprResult(code="", inferred_type="unknown", error="missing args in map_get_default", error_line=expr.line)
+        define tgt_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+        if length of string tgt_res.error > 0:
+            return tgt_res
+        define key_res: ExprResult as transpile_expr(expr.children[0], symbols, records, functions)
+        if length of string key_res.error > 0:
+            return key_res
+        define def_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
+        if length of string def_res.error > 0:
+            return def_res
+        define tt: String as tgt_res.inferred_type
+        define kt: String as map_key_type_of(tt)
+        define vt: String as map_val_type_of(tt)
+        define m_type: String as mangle_type(kt) + "_" + mangle_type(vt)
+        define dcode: String as def_res.code
+        if (expr.children[1].kind == "empty" or (expr.children[1].kind == "list" and length of expr.children[1].children == 0)) and vt starts with "List<" and vt ends with ">":
+            set dcode to "_meme_list_" + mangle_type(element_type_of(vt)) + "_new()"
+        else if dcode == "{0}" and vt starts with "Optional<":
+            set dcode to "(" + c_type(vt) + "){0}"
+        return ExprResult(code="_meme_map_" + m_type + "_get_default(" + tgt_res.code + ", " + key_res.code + ", " + dcode + ")", inferred_type=vt, error="", error_line=0)
 
     if ekind == "list":
         define el_codes: List<String> as empty List<String>
@@ -1464,6 +1723,13 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 if length of string s_res.error > 0:
                     return s_res
                 return ExprResult(code="__extension__ ({ int64_t _val; _meme_try_parse_int(" + s_res.code + ", &_val) ? _val : (" + r_res.code + "); })", inferred_type="Int", error="", error_line=0)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_file" and expr.children[0].child is not nothing:
+                define p_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
+                if length of string p_res.error > 0:
+                    return p_res
+                if expr.children[1].kind == "nothing" or r_res.code == "{0}" or rt == "nothing" or rt == "Optional<Void>":
+                    return ExprResult(code="_meme_read_file_string_opt(" + p_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
+                return ExprResult(code="__extension__ ({ meme_opt_String _o = _meme_read_file_string_opt(" + p_res.code + "); _o.present ? _o.value : (" + r_res.code + "); })", inferred_type="String", error="", error_line=0)
             if r_res.code == "{0}" or expr.children[1].kind == "nothing" or rt == "nothing" or rt == "Optional<Void>" or rt == "Optional<unknown>":
                 return ExprResult(code=l_res.code, inferred_type=lt, error="", error_line=0)
             define or_left: String as l_res.code
@@ -1489,6 +1755,13 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             return ExprResult(code="_meme_starts_with(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
         if op == "ends with":
             return ExprResult(code="_meme_ends_with_ci(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
+
+        if op == "has key":
+            if lt starts with "Map<":
+                define m_k: String as mangle_type(map_key_type_of(lt))
+                define m_v: String as mangle_type(map_val_type_of(lt))
+                return ExprResult(code="_meme_map_" + m_k + "_" + m_v + "_has_key(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
+            return ExprResult(code="false", inferred_type="Bool", error="has key requires Map target, got " + lt, error_line=expr.line)
 
         if op == "contains":
             if lt starts with "Set<":
@@ -1710,11 +1983,11 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             return ExprResult(code="_meme_format_float(" + t_res.code + ", " + d_res.code + ")", inferred_type="String", error="", error_line=0)
         if bname == "read_file":
             if expr.child is nothing:
-                return ExprResult(code="{0}", inferred_type="Optional<String>", error="", error_line=0)
+                return ExprResult(code="\"\"", inferred_type="String", error="", error_line=0)
             define p_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
             if length of string p_res.error > 0:
                 return p_res
-            return ExprResult(code="_meme_read_file_string_opt(" + p_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
+            return ExprResult(code="_meme_read_file_string(" + p_res.code + ")", inferred_type="String", error="", error_line=0)
         if bname == "file_exists":
             if expr.child is nothing:
                 return ExprResult(code="false", inferred_type="Bool", error="", error_line=0)
@@ -1754,6 +2027,8 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 if length of string p_res.error > 0:
                     return p_res
                 if length of expr.children > 1:
+                    if expr.children[1].kind == "empty" or (expr.children[1].kind == "list" and length of expr.children[1].children == 0):
+                        return ExprResult(code="_meme_read_json_records_" + c_ident(rname) + "_or(" + p_res.code + ", _meme_list_" + mangle_type(rname) + "_new())", inferred_type="List<" + rname + ">", error="", error_line=0)
                     define d_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
                     if length of string d_res.error > 0:
                         return d_res
@@ -1771,12 +2046,17 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 if length of string p_res.error > 0:
                     return p_res
                 if length of expr.children > 1:
+                    if expr.children[1].kind == "nothing":
+                        return ExprResult(code="_meme_read_json_list_" + el_lower + "_opt(" + p_res.code + ")", inferred_type="Optional<" + tname + ">", error="", error_line=0)
+                    if expr.children[1].kind == "empty" or (expr.children[1].kind == "list" and length of expr.children[1].children == 0):
+                        return ExprResult(code="_meme_read_json_list_" + el_lower + "_or(" + p_res.code + ", _meme_list_" + mangle_type(el_t) + "_new())", inferred_type=tname, error="", error_line=0)
                     define d_res: ExprResult as transpile_expr(expr.children[1], symbols, records, functions)
                     if length of string d_res.error > 0:
                         return d_res
                     if d_res.code != "{0}":
                         return ExprResult(code="_meme_read_json_list_" + el_lower + "_or(" + p_res.code + ", " + d_res.code + ")", inferred_type=tname, error="", error_line=0)
-                return ExprResult(code="_meme_read_json_list_" + el_lower + "_opt(" + p_res.code + ")", inferred_type="Optional<" + tname + ">", error="", error_line=0)
+                    return ExprResult(code="_meme_read_json_list_" + el_lower + "_opt(" + p_res.code + ")", inferred_type="Optional<" + tname + ">", error="", error_line=0)
+                return ExprResult(code="_meme_read_json_list_" + el_lower + "(" + p_res.code + ")", inferred_type=tname, error="", error_line=0)
 
     if ekind == "opaque":
         return ExprResult(code="", inferred_type="unknown", error="construct 'opaque' is outside the transpiler subset", error_line=expr.line)
@@ -1905,7 +2185,7 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
                 set val_code to c_copy_expr(val_code, final_t, records)
             else if val_code == "{0}" and final_t starts with "Optional<":
                 set val_code to "(" + c_t + "){0}"
-            else if (value of stmt.child).kind == "empty":
+            else if ((value of stmt.child).kind == "empty" or ((value of stmt.child).kind == "list" and length of (value of stmt.child).children == 0)) and final_t starts with "List<" and final_t ends with ">":
                 set val_code to "_meme_list_" + mangle_type(element_type_of(final_t)) + "_new()"
 
         append pad + c_t + " " + c_ident(var_name) + " = " + val_code + ";" to out_lines
@@ -1961,8 +2241,13 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
                 define m_el: String as mangle_type(element_type_of(base_t))
                 append pad + "_meme_list_" + m_el + "_set(&" + c_ident(base_name) + ", " + idx_trans_res.code + ", " + val_code + ");" to out_lines
             else if base_t starts with "Map<":
+                define vt: String as map_val_type_of(base_t)
                 define m_k: String as mangle_type(map_key_type_of(base_t))
-                define m_v: String as mangle_type(map_val_type_of(base_t))
+                define m_v: String as mangle_type(vt)
+                if stmt.child is not nothing and (value of stmt.child).kind == "identifier":
+                    set val_code to c_copy_expr(val_code, vt, records)
+                else if val_code == "{0}" and vt starts with "Optional<":
+                    set val_code to "(" + c_type(vt) + "){0}"
                 append pad + "_meme_map_" + m_k + "_" + m_v + "_set(&" + c_ident(base_name) + ", " + idx_trans_res.code + ", " + val_code + ");" to out_lines
             else:
                 return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="cannot index-assign unknown type for " + base_name, error_line=stmt.line)
@@ -2346,11 +2631,125 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
             append pad + "_meme_write_file(" + p_res.code + ", " + e_res.code + ");" to out_lines
         else:
             define tgt_t: String as e_res.inferred_type
+            append pad + "{" to out_lines
             if tgt_t starts with "List<":
                 define rname: String as element_type_of(tgt_t)
-                append pad + "_meme_write_file(" + p_res.code + ", _meme_serialize_json_records_" + c_ident(rname) + "(" + e_res.code + "));" to out_lines
+                append pad + "    char* _jstr = _meme_serialize_json_records_" + c_ident(rname) + "(" + e_res.code + ");" to out_lines
             else:
-                append pad + "_meme_write_file(" + p_res.code + ", _meme_serialize_json_record_" + c_ident(tgt_t) + "(" + e_res.code + "));" to out_lines
+                append pad + "    char* _jstr = _meme_serialize_json_record_" + c_ident(tgt_t) + "(" + e_res.code + ");" to out_lines
+            append pad + "    _meme_write_file(" + p_res.code + ", _jstr);" to out_lines
+            append pad + "    free(_jstr);" to out_lines
+            append pad + "}" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "sort":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="missing target in sort", error_line=stmt.line)
+        define tgt: String as trim (value of stmt.child).value
+        define opt_t: Optional<String> as lookup_symbol(symbols, tgt)
+        define el_t: String as "Int"
+        if opt_t is not nothing:
+            set el_t to element_type_of(value of opt_t)
+        define m_el: String as mangle_type(el_t)
+        define desc_flag: String as "false"
+        if stmt.value == "descending":
+            set desc_flag to "true"
+        append pad + "_meme_list_" + m_el + "_sort(&" + c_ident(tgt) + ", " + desc_flag + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "filter":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="missing predicate in filter", error_line=stmt.line)
+        define tgt: String as trim stmt.value
+        define opt_t: Optional<String> as lookup_symbol(symbols, tgt)
+        define el_t: String as "Int"
+        if opt_t is not nothing:
+            set el_t to element_type_of(value of opt_t)
+        define pred: Node as value of stmt.child
+        define iv: String as find_filter_item_var(pred, symbols)
+        if length of string iv == 0:
+            set iv to "item"
+        define pred_syms: List<VarSymbol> as symbols
+        append VarSymbol(name=iv, var_type=el_t, depth=indent + 1) to pred_syms
+        define p_res: ExprResult as transpile_expr(pred, pred_syms, records, functions)
+        if length of string p_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=p_res.error, error_line=p_res.error_line)
+        define c_tgt: String as c_ident(tgt)
+        define c_iv: String as c_ident(iv)
+        define c_el: String as c_type(el_t)
+        append pad + "{" to out_lines
+        append pad + "    _meme_list_" + mangle_type(el_t) + "_detach(&" + c_tgt + ");" to out_lines
+        append pad + "    int64_t _w = 0;" to out_lines
+        append pad + "    for (int64_t _r = 0; _r < " + c_tgt + ".len; ++_r) {" to out_lines
+        append pad + "        " + c_el + " " + c_iv + " = " + c_tgt + ".data[_r];" to out_lines
+        append pad + "        (void)" + c_iv + ";" to out_lines
+        append pad + "        if (" + p_res.code + ") {" to out_lines
+        append pad + "            " + c_tgt + ".data[_w++] = " + c_tgt + ".data[_r];" to out_lines
+        append pad + "        }" to out_lines
+        append pad + "    }" to out_lines
+        append pad + "    " + c_tgt + ".len = _w;" to out_lines
+        append pad + "}" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "match":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="missing target in match", error_line=stmt.line)
+        define tgt_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string tgt_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=tgt_res.error, error_line=tgt_res.error_line)
+        define tgt_t: String as tgt_res.inferred_type
+        define m_var: String as "_meme_m_" + text of stmt.line
+        append pad + "{" to out_lines
+        append pad + "    " + c_type(tgt_t) + " " + m_var + " = " + tgt_res.code + ";" to out_lines
+        append pad + "    (void)" + m_var + ";" to out_lines
+        define has_when: Bool as false
+        define when_idx: Int as 0
+        for each c in stmt.children:
+            if c.kind == "case" and c.value == "when" and c.child is not nothing:
+                set has_when to true
+                define cv_res: ExprResult as transpile_expr(value of c.child, symbols, records, functions)
+                if length of string cv_res.error > 0:
+                    return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=cv_res.error, error_line=cv_res.error_line)
+                define kw: String as "if"
+                if when_idx > 0:
+                    set kw to "} else if"
+                define cond: String as "(" + m_var + " == " + cv_res.code + ")"
+                if tgt_t == "String":
+                    set cond to "(strcmp(" + m_var + ", " + cv_res.code + ") == 0)"
+                append pad + "    " + kw + " " + cond + " {" to out_lines
+                define case_syms: List<VarSymbol> as symbols
+                for each cs in c.children:
+                    define sub_res: StmtResult as transpile_stmt(cs, case_syms, out_recs, out_fns, indent + 2)
+                    if length of string sub_res.error > 0:
+                        return sub_res
+                    set case_syms to sub_res.new_symbols
+                    for each l in sub_res.lines:
+                        append l to out_lines
+                set when_idx to when_idx + 1
+        for each c in stmt.children:
+            if c.kind == "case" and c.value == "otherwise":
+                if has_when:
+                    append pad + "    } else {" to out_lines
+                    define def_syms: List<VarSymbol> as symbols
+                    for each cs in c.children:
+                        define sub_res: StmtResult as transpile_stmt(cs, def_syms, out_recs, out_fns, indent + 2)
+                        if length of string sub_res.error > 0:
+                            return sub_res
+                        set def_syms to sub_res.new_symbols
+                        for each l in sub_res.lines:
+                            append l to out_lines
+                else:
+                    define def_syms: List<VarSymbol> as symbols
+                    for each cs in c.children:
+                        define sub_res: StmtResult as transpile_stmt(cs, def_syms, out_recs, out_fns, indent + 1)
+                        if length of string sub_res.error > 0:
+                            return sub_res
+                        set def_syms to sub_res.new_symbols
+                        for each l in sub_res.lines:
+                            append l to out_lines
+        if has_when:
+            append pad + "    }" to out_lines
+        append pad + "}" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "use":
@@ -2376,33 +2775,32 @@ function add_type_recursive(types: List<String>, t: String) -> List<String>:
     if t == "" or t == "unknown" or t == "Void" or t == "Int" or t == "Float" or t == "Bool" or t == "String":
         return types
     define clean_t: String as trim t
+    define out: List<String> as types
+    if clean_t starts with "List<" and clean_t ends with ">":
+        set out to add_type_recursive(out, element_type_of(clean_t))
+    else if clean_t starts with "Set<" and clean_t ends with ">":
+        set out to add_type_recursive(out, element_type_of(clean_t))
+    else if clean_t starts with "Map<" and clean_t ends with ">":
+        set out to add_type_recursive(out, map_key_type_of(clean_t))
+        set out to add_type_recursive(out, map_val_type_of(clean_t))
+    else if clean_t starts with "Optional<" and clean_t ends with ">":
+        set out to add_type_recursive(out, element_type_of(clean_t))
     define found: Bool as false
-    for each existing in types:
+    for each existing in out:
         if existing == clean_t:
             set found to true
             break
-    define out: List<String> as types
     if not found:
         append clean_t to out
-    if clean_t starts with "List<" and clean_t ends with ">":
-        define inner: String as element_type_of(clean_t)
-        return add_type_recursive(out, inner)
-    if clean_t starts with "Set<" and clean_t ends with ">":
-        define inner: String as element_type_of(clean_t)
-        return add_type_recursive(out, inner)
-    if clean_t starts with "Map<" and clean_t ends with ">":
-        define k_t: String as map_key_type_of(clean_t)
-        define v_t: String as map_val_type_of(clean_t)
-        define step1: List<String> as add_type_recursive(out, k_t)
-        return add_type_recursive(step1, v_t)
-    if clean_t starts with "Optional<" and clean_t ends with ">":
-        define inner: String as element_type_of(clean_t)
-        return add_type_recursive(out, inner)
     return out
 
-function collect_types_from_expr(expr: Node, types: List<String>) -> List<String>:
+function collect_types_from_expr_typed(expr: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>, types: List<String>) -> List<String>:
     define out: List<String> as types
     define ekind: String as expr.kind
+    if ekind == "map" or ekind == "list" or ekind == "optional":
+        define inf: InferResult as infer_expr(expr, symbols, records, functions)
+        if inf.inferred_type != "" and inf.inferred_type != "unknown" and inf.inferred_type != "Optional<Void>" and inf.inferred_type != "List<unknown>":
+            set out to add_type_recursive(out, inf.inferred_type)
     if ekind == "empty_collection":
         define ts: String as expr.value
         define ts_ok: Bool as (ts starts with "List<" or ts starts with "Set<" or ts starts with "Map<")
@@ -2435,53 +2833,213 @@ function collect_types_from_expr(expr: Node, types: List<String>) -> List<String
         else if bname == "read_file":
             set out to add_type_recursive(out, "Optional<String>")
     if expr.child is not nothing:
-        set out to collect_types_from_expr(value of expr.child, out)
+        set out to collect_types_from_expr_typed(value of expr.child, symbols, records, functions, out)
     for each c in expr.children:
-        set out to collect_types_from_expr(c, out)
+        set out to collect_types_from_expr_typed(c, symbols, records, functions, out)
     return out
 
-function collect_types_from_stmt(stmt: Node, types: List<String>) -> List<String>:
-    define out: List<String> as types
+function collect_all_from_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>, types: List<String>, json_recs: List<String>) -> TypeCollectResult:
+    define out_types: List<String> as types
+    define out_syms: List<VarSymbol> as symbols
+    define out_j: List<String> as json_recs
     define skind: String as stmt.kind
+
     if skind == "record":
-        set out to add_type_recursive(out, stmt.value)
+        set out_types to add_type_recursive(out_types, stmt.value)
         for each f in stmt.children:
             if f.kind == "field" and f.child is not nothing:
-                set out to add_type_recursive(out, (value of f.child).value)
-    else if skind == "function":
+                set out_types to add_type_recursive(out_types, (value of f.child).value)
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "function":
+        define fn_syms: List<VarSymbol> as symbols
         if stmt.child is not nothing:
             define sig: Node as value of stmt.child
             define sig_val: String as sig.value
             if sig_val starts with "-> ":
                 define sig_l: Int as length of string sig_val
                 if sig_l > 3:
-                    set out to add_type_recursive(out, trim (slice sig_val from 3 to sig_l))
+                    set out_types to add_type_recursive(out_types, trim (slice sig_val from 3 to sig_l))
             for each p in sig.children:
                 if p.kind == "param" and p.child is not nothing:
-                    set out to add_type_recursive(out, (value of p.child).value)
+                    define pt: String as (value of p.child).value
+                    set out_types to add_type_recursive(out_types, pt)
+                    append VarSymbol(name=p.value, var_type=pt, depth=1) to fn_syms
         for each s in stmt.children:
-            set out to collect_types_from_stmt(s, out)
-    else if skind == "define":
+            define sub: TypeCollectResult as collect_all_from_stmt(s, fn_syms, records, functions, out_types, out_j)
+            set fn_syms to sub.symbols
+            set out_types to sub.types
+            set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "define":
         define name_val: String as stmt.value
         define colon_pos: Int as index of ": " in name_val
+        define var_name: String as ""
+        define ann_type: String as ""
         if colon_pos != -1:
-            define ann_type: String as trim (slice name_val from colon_pos + 2 to length of string name_val)
-            set out to add_type_recursive(out, ann_type)
+            set var_name to trim (slice name_val from 0 to colon_pos)
+            set ann_type to trim (slice name_val from colon_pos + 2 to length of string name_val)
+        else:
+            set var_name to trim name_val
+        if var_name starts with "list ":
+            set var_name to trim (slice var_name from 5 to length of string var_name)
+        else if var_name starts with "set ":
+            set var_name to trim (slice var_name from 4 to length of string var_name)
+        if length of string ann_type > 0:
+            set out_types to add_type_recursive(out_types, ann_type)
+        define rhs_t: String as "unknown"
         if stmt.child is not nothing:
-            set out to collect_types_from_expr(value of stmt.child, out)
-    else:
-        if stmt.child is not nothing:
-            set out to collect_types_from_expr(value of stmt.child, out)
-        for each c in stmt.children:
-            if c.kind == "branch":
-                if c.child is not nothing:
-                    set out to collect_types_from_expr(value of c.child, out)
-                for each bs in c.children:
-                    set out to collect_types_from_stmt(bs, out)
-            else:
-                set out to collect_types_from_stmt(c, out)
-    return out
+            set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+            if length of string ann_type == 0:
+                define inf: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+                set rhs_t to inf.inferred_type
+        define final_t: String as rhs_t
+        if length of string ann_type > 0:
+            set final_t to ann_type
+        append VarSymbol(name=var_name, var_type=final_t, depth=0) to out_syms
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
 
+    if skind == "for-each":
+        define col_t: String as "unknown"
+        if stmt.child is not nothing:
+            set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+            define col_inf: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            set col_t to col_inf.inferred_type
+        define itm_t: String as "unknown"
+        if col_t starts with "Map<":
+            set itm_t to map_key_type_of(col_t)
+        else if col_t starts with "Set<" or col_t starts with "List<":
+            set itm_t to element_type_of(col_t)
+        define name_str: String as stmt.value
+        define comma_idx: Int as index of "," in name_str
+        define idx_name: String as ""
+        define itm_name: String as trim name_str
+        if comma_idx != -1:
+            set idx_name to trim (slice name_str from 0 to comma_idx)
+            set itm_name to trim (slice name_str from comma_idx + 1 to length of string name_str)
+        else if name_str starts with "index " and name_str contains " item ":
+            define item_kw_pos: Int as index of " item " in name_str
+            set idx_name to trim (slice name_str from 6 to item_kw_pos)
+            set itm_name to trim (slice name_str from item_kw_pos + 6 to length of string name_str)
+        define loop_syms: List<VarSymbol> as symbols
+        if length of string idx_name > 0:
+            append VarSymbol(name=idx_name, var_type="Int", depth=1) to loop_syms
+        append VarSymbol(name=itm_name, var_type=itm_t, depth=1) to loop_syms
+        for each s in stmt.children:
+            define sub: TypeCollectResult as collect_all_from_stmt(s, loop_syms, records, functions, out_types, out_j)
+            set loop_syms to sub.symbols
+            set out_types to sub.types
+            set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "for-range":
+        if stmt.child is not nothing:
+            define rn: Node as value of stmt.child
+            if length of rn.children >= 2:
+                set out_types to collect_types_from_expr_typed(rn.children[0], symbols, records, functions, out_types)
+                set out_types to collect_types_from_expr_typed(rn.children[1], symbols, records, functions, out_types)
+                set out_j to collect_json_records_from_expr(rn.children[0], out_j)
+                set out_j to collect_json_records_from_expr(rn.children[1], out_j)
+        define loop_syms: List<VarSymbol> as symbols
+        append VarSymbol(name=stmt.value, var_type="Int", depth=1) to loop_syms
+        for each s in stmt.children:
+            define sub: TypeCollectResult as collect_all_from_stmt(s, loop_syms, records, functions, out_types, out_j)
+            set loop_syms to sub.symbols
+            set out_types to sub.types
+            set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "if":
+        for each b in stmt.children:
+            if b.kind == "branch":
+                if b.child is not nothing:
+                    set out_types to collect_types_from_expr_typed(value of b.child, symbols, records, functions, out_types)
+                    set out_j to collect_json_records_from_expr(value of b.child, out_j)
+                define b_syms: List<VarSymbol> as symbols
+                for each bs in b.children:
+                    define sub: TypeCollectResult as collect_all_from_stmt(bs, b_syms, records, functions, out_types, out_j)
+                    set b_syms to sub.symbols
+                    set out_types to sub.types
+                    set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "match":
+        if stmt.child is not nothing:
+            set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+        for each c in stmt.children:
+            if c.kind == "case":
+                if c.child is not nothing:
+                    set out_types to collect_types_from_expr_typed(value of c.child, symbols, records, functions, out_types)
+                    set out_j to collect_json_records_from_expr(value of c.child, out_j)
+                define c_syms: List<VarSymbol> as symbols
+                for each cs in c.children:
+                    define sub: TypeCollectResult as collect_all_from_stmt(cs, c_syms, records, functions, out_types, out_j)
+                    set c_syms to sub.symbols
+                    set out_types to sub.types
+                    set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "while" or skind == "test":
+        if stmt.child is not nothing:
+            set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+        define w_syms: List<VarSymbol> as symbols
+        for each s in stmt.children:
+            define sub: TypeCollectResult as collect_all_from_stmt(s, w_syms, records, functions, out_types, out_j)
+            set w_syms to sub.symbols
+            set out_types to sub.types
+            set out_j to sub.json_recs
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "write":
+        if stmt.value != "file" and stmt.child is not nothing:
+            define e_inf: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            define tt: String as e_inf.inferred_type
+            define rname: String as tt
+            if tt starts with "List<" and tt ends with ">":
+                set rname to element_type_of(tt)
+            define found: Bool as false
+            for each existing in out_j:
+                if existing == rname:
+                    set found to true
+                    break
+            if not found and has_record(records, rname):
+                append rname to out_j
+        if stmt.child is not nothing:
+            set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+        for each c in stmt.children:
+            set out_types to collect_types_from_expr_typed(c, symbols, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(c, out_j)
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if skind == "filter":
+        if stmt.child is not nothing:
+            define opt_t: Optional<String> as lookup_symbol(symbols, trim stmt.value)
+            define el_t: String as "Int"
+            if opt_t is not nothing and (value of opt_t) starts with "List<":
+                set el_t to element_type_of(value of opt_t)
+            define pred: Node as value of stmt.child
+            define iv: String as find_filter_item_var(pred, symbols)
+            if length of string iv == 0:
+                set iv to "item"
+            define pred_syms: List<VarSymbol> as symbols
+            append VarSymbol(name=iv, var_type=el_t, depth=1) to pred_syms
+            set out_types to collect_types_from_expr_typed(pred, pred_syms, records, functions, out_types)
+            set out_j to collect_json_records_from_expr(pred, out_j)
+        return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
+
+    if stmt.child is not nothing:
+        set out_types to collect_types_from_expr_typed(value of stmt.child, symbols, records, functions, out_types)
+        set out_j to collect_json_records_from_expr(value of stmt.child, out_j)
+    for each c in stmt.children:
+        set out_types to collect_types_from_expr_typed(c, symbols, records, functions, out_types)
+        set out_j to collect_json_records_from_expr(c, out_j)
+    return TypeCollectResult(types=out_types, symbols=out_syms, json_recs=out_j)
 
 function collect_json_records_from_expr(expr: Node, out: List<String>) -> List<String>:
     define res: List<String> as out
@@ -2511,33 +3069,14 @@ function collect_json_records_from_expr(expr: Node, out: List<String>) -> List<S
         set res to collect_json_records_from_expr(c, res)
     return res
 
-function collect_json_records_from_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>, out: List<String>) -> List<String>:
-    define res: List<String> as out
-    if stmt.kind == "write" and stmt.value != "file":
-        if stmt.child is not nothing:
-            define e_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
-            define tt: String as e_res.inferred_type
-            define rname: String as tt
-            if tt starts with "List<" and tt ends with ">":
-                set rname to element_type_of(tt)
-            define found: Bool as false
-            for each existing in res:
-                if existing == rname:
-                    set found to true
-                    break
-            if not found and has_record(records, rname):
-                append rname to res
-    if stmt.child is not nothing:
-        set res to collect_json_records_from_expr(value of stmt.child, res)
-    for each c in stmt.children:
-        if c.kind == "branch":
-            if c.child is not nothing:
-                set res to collect_json_records_from_expr(value of c.child, res)
-            for each bs in c.children:
-                set res to collect_json_records_from_stmt(bs, symbols, records, functions, res)
-        else:
-            set res to collect_json_records_from_stmt(c, symbols, records, functions, res)
-    return res
+function extract_record_from_type(t: String, records: List<RecordDef>) -> String:
+    if has_record(records, t):
+        return t
+    if (t starts with "Optional<" or t starts with "List<" or t starts with "Set<") and t ends with ">":
+        return extract_record_from_type(element_type_of(t), records)
+    if t starts with "Map<" and t ends with ">":
+        return extract_record_from_type(map_val_type_of(t), records)
+    return ""
 
 function expand_transitive_json_records(json_recs: List<String>, records: List<RecordDef>) -> List<String>:
     define out: List<String> as empty List<String>
@@ -2551,18 +3090,7 @@ function expand_transitive_json_records(json_recs: List<String>, records: List<R
             if r_opt is not nothing:
                 define rec: RecordDef as value of r_opt
                 for each f in rec.fields:
-                    define ft: String as f.field_type
-                    define inner: String as ""
-                    if has_record(records, ft):
-                        set inner to ft
-                    else if ft starts with "List<" and ft ends with ">":
-                        define el: String as element_type_of(ft)
-                        if has_record(records, el):
-                            set inner to el
-                    else if ft starts with "Map<" and ft ends with ">":
-                        define vt: String as map_val_type_of(ft)
-                        if has_record(records, vt):
-                            set inner to vt
+                    define inner: String as extract_record_from_type(f.field_type, records)
                     if inner != "":
                         define found: Bool as false
                         for each existing in out:
@@ -2574,6 +3102,27 @@ function expand_transitive_json_records(json_recs: List<String>, records: List<R
                             set changed to true
                             break
     return out
+
+function type_references_record(t: String, records: List<RecordDef>) -> Bool:
+    if has_record(records, t):
+        return true
+    if (t starts with "List<" or t starts with "Set<" or t starts with "Optional<") and t ends with ">":
+        return type_references_record(element_type_of(t), records)
+    if t starts with "Map<" and t ends with ">":
+        return type_references_record(map_key_type_of(t), records) or type_references_record(map_val_type_of(t), records)
+    return false
+
+function all_referenced_records_emitted(t: String, records: List<RecordDef>, emitted: List<String>) -> Bool:
+    if has_record(records, t):
+        for each e in emitted:
+            if e == t:
+                return true
+        return false
+    if (t starts with "List<" or t starts with "Set<" or t starts with "Optional<") and t ends with ">":
+        return all_referenced_records_emitted(element_type_of(t), records, emitted)
+    if t starts with "Map<" and t ends with ">":
+        return all_referenced_records_emitted(map_key_type_of(t), records, emitted) and all_referenced_records_emitted(map_val_type_of(t), records, emitted)
+    return true
 
 function transpile_file_to_result(path: String) -> TranspileResult:
     define root_opt: Optional<Node> as parse_file(path)
@@ -2622,49 +3171,59 @@ function transpile_file_to_result(path: String) -> TranspileResult:
         if normalize_file_path(m_path) != norm_root:
             append m_path to used_modules
 
-    # Load definitions and collect types from all ordered modules (transitive dependencies first, then root file)
+    # Parse each ordered module once (reusing already-parsed root) and load definitions
+    define parsed_roots: List<Node> as empty List<Node>
     for each m_path in full_col.order:
-        define m_node_opt: Optional<Node> as parse_file(m_path)
-        if m_node_opt is not nothing:
-            define m_root: Node as value of m_node_opt
-            for each ms in m_root.children:
-                set all_types to collect_types_from_stmt(ms, all_types)
-                if ms.kind == "record":
-                    if not has_record(records, ms.value):
-                        define mfdefs: List<FieldDef> as empty List<FieldDef>
-                        for each mf in ms.children:
-                            if mf.kind == "field":
-                                define mft: String as "unknown"
-                                if mf.child is not nothing:
-                                    set mft to (value of mf.child).value
-                                append FieldDef(name=mf.value, field_type=mft) to mfdefs
-                        append RecordDef(name=ms.value, fields=mfdefs) to records
-                else if ms.kind == "function":
-                    define f_opt: Optional<FnDef> as find_function(functions, ms.value)
-                    if f_opt is nothing:
-                        define mp_names: List<String> as empty List<String>
-                        define mp_types: List<String> as empty List<String>
-                        define mret_t: String as "Void"
-                        if ms.child is not nothing:
-                            define msig: Node as value of ms.child
-                            define msig_val: String as msig.value
-                            if msig_val starts with "-> ":
-                                define msig_l: Int as length of string msig_val
-                                if msig_l > 3:
-                                    set mret_t to trim (slice msig_val from 3 to msig_l)
-                            for each mp in msig.children:
-                                if mp.kind == "param":
-                                    append mp.value to mp_names
-                                    define mpt: String as "unknown"
-                                    if mp.child is not nothing:
-                                        set mpt to (value of mp.child).value
-                                    append mpt to mp_types
-                        append FnDef(name=ms.value, param_names=mp_names, param_types=mp_types, ret_type=mret_t) to functions
+        if normalize_file_path(m_path) == norm_root:
+            append root to parsed_roots
+        else:
+            define m_node_opt: Optional<Node> as parse_file(m_path)
+            if m_node_opt is not nothing:
+                append value of m_node_opt to parsed_roots
 
-    # Collect json_records
+    for each m_root in parsed_roots:
+        for each ms in m_root.children:
+            if ms.kind == "record":
+                if not has_record(records, ms.value):
+                    define mfdefs: List<FieldDef> as empty List<FieldDef>
+                    for each mf in ms.children:
+                        if mf.kind == "field":
+                            define mft: String as "unknown"
+                            if mf.child is not nothing:
+                                set mft to (value of mf.child).value
+                            append FieldDef(name=mf.value, field_type=mft) to mfdefs
+                    append RecordDef(name=ms.value, fields=mfdefs) to records
+            else if ms.kind == "function":
+                define f_opt: Optional<FnDef> as find_function(functions, ms.value)
+                if f_opt is nothing:
+                    define mp_names: List<String> as empty List<String>
+                    define mp_types: List<String> as empty List<String>
+                    define mret_t: String as "Void"
+                    if ms.child is not nothing:
+                        define msig: Node as value of ms.child
+                        define msig_val: String as msig.value
+                        if msig_val starts with "-> ":
+                            define msig_l: Int as length of string msig_val
+                            if msig_l > 3:
+                                set mret_t to trim (slice msig_val from 3 to msig_l)
+                        for each mp in msig.children:
+                            if mp.kind == "param":
+                                append mp.value to mp_names
+                                define mpt: String as "unknown"
+                                if mp.child is not nothing:
+                                    set mpt to (value of mp.child).value
+                                append mpt to mp_types
+                    append FnDef(name=ms.value, param_names=mp_names, param_types=mp_types, ret_type=mret_t) to functions
+
+    # Collect types and json_records across all modules with full records/functions/symbol context
     define json_records: List<String> as empty List<String>
-    for each s in root.children:
-        set json_records to collect_json_records_from_stmt(s, symbols, records, functions, json_records)
+    for each m_root in parsed_roots:
+        define m_syms: List<VarSymbol> as empty List<VarSymbol>
+        for each ms in m_root.children:
+            define cres: TypeCollectResult as collect_all_from_stmt(ms, m_syms, records, functions, all_types, json_records)
+            set all_types to cres.types
+            set m_syms to cres.symbols
+            set json_records to cres.json_recs
     set json_records to expand_transitive_json_records(json_records, records)
     for each jr in json_records:
         set all_types to add_type_recursive(all_types, "Optional<" + jr + ">")
@@ -2697,35 +3256,63 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     for each r in records:
         append "typedef struct " + c_ident(r.name) + " " + c_ident(r.name) + ";" to out_lines
 
-    # Container struct definitions (Lists, Sets, Optionals, and non-record Maps)
+    # Pass 1: Non-record-referencing container struct definitions (inner-first)
     for each t in all_types:
-        if t starts with "List<" and t ends with ">":
-            for each l in emit_list_struct(element_type_of(t)):
-                append l to out_lines
-        else if t starts with "Set<" and t ends with ">":
-            for each l in emit_set_struct(element_type_of(t)):
-                append l to out_lines
-        else if t starts with "Optional<" and t ends with ">":
-            for each l in emit_opt_struct(element_type_of(t), records):
-                append l to out_lines
-        else if t starts with "Map<" and t ends with ">":
-            define kt: String as map_key_type_of(t)
-            define vt: String as map_val_type_of(t)
-            if not has_record(records, kt) and not has_record(records, vt):
-                for each l in emit_map_struct(kt, vt):
+        if not type_references_record(t, records):
+            if t starts with "List<" and t ends with ">":
+                for each l in emit_list_struct(element_type_of(t)):
+                    append l to out_lines
+            else if t starts with "Set<" and t ends with ">":
+                for each l in emit_set_struct(element_type_of(t)):
+                    append l to out_lines
+            else if t starts with "Optional<" and t ends with ">":
+                for each l in emit_opt_struct(element_type_of(t), records):
+                    append l to out_lines
+            else if t starts with "Map<" and t ends with ">":
+                for each l in emit_map_struct(map_key_type_of(t), map_val_type_of(t)):
                     append l to out_lines
 
-    # Record struct declarations, followed by record-dependent Map structs
+    # Pass 2: Pointer-safe record containers (no Map< inside)
+    for each t in all_types:
+        if type_references_record(t, records) and not (t contains "Map<"):
+            if t starts with "List<" and t ends with ">":
+                for each l in emit_list_struct(element_type_of(t)):
+                    append l to out_lines
+            else if t starts with "Set<" and t ends with ">":
+                for each l in emit_set_struct(element_type_of(t)):
+                    append l to out_lines
+            else if t starts with "Optional<" and t ends with ">":
+                for each l in emit_opt_struct(element_type_of(t), records):
+                    append l to out_lines
+
+    # Pass 3: Record structs followed by any newly unlocked Map-containing record containers
+    define emitted_records: List<String> as empty List<String>
+    define emitted_rec_types: List<String> as empty List<String>
     for each r in records:
         for each l in emit_record_decl(r):
             append l to out_lines
+        append r.name to emitted_records
         for each t in all_types:
-            if t starts with "Map<" and t ends with ">":
-                define kt: String as map_key_type_of(t)
-                define vt: String as map_val_type_of(t)
-                if vt == r.name or kt == r.name:
-                    for each l in emit_map_struct(kt, vt):
-                        append l to out_lines
+            if type_references_record(t, records) and (t contains "Map<"):
+                define already_m: Bool as false
+                for each em in emitted_rec_types:
+                    if em == t:
+                        set already_m to true
+                        break
+                if not already_m and all_referenced_records_emitted(t, records, emitted_records):
+                    append t to emitted_rec_types
+                    if t starts with "Map<" and t ends with ">":
+                        for each l in emit_map_struct(map_key_type_of(t), map_val_type_of(t)):
+                            append l to out_lines
+                    else if t starts with "List<" and t ends with ">":
+                        for each l in emit_list_struct(element_type_of(t)):
+                            append l to out_lines
+                    else if t starts with "Set<" and t ends with ">":
+                        for each l in emit_set_struct(element_type_of(t)):
+                            append l to out_lines
+                    else if t starts with "Optional<" and t ends with ">":
+                        for each l in emit_opt_struct(element_type_of(t), records):
+                            append l to out_lines
 
     # Container & record prototypes
     for each t in all_types:
@@ -2733,7 +3320,7 @@ function transpile_file_to_result(path: String) -> TranspileResult:
             for each l in emit_list_proto(element_type_of(t)):
                 append l to out_lines
         else if t starts with "Set<" and t ends with ">":
-            for each l in emit_set_proto(element_type_of(t)):
+            for each l in emit_set_proto(element_type_of(t), records):
                 append l to out_lines
         else if t starts with "Map<" and t ends with ">":
             for each l in emit_map_proto(map_key_type_of(t), map_val_type_of(t)):
@@ -2776,6 +3363,8 @@ function transpile_file_to_result(path: String) -> TranspileResult:
         append l to out_lines
     for each l in get_c_json_writer_helpers():
         append l to out_lines
+    for each l in emit_c_json_list_opt_helpers(all_types):
+        append l to out_lines
 
     # JSON record reader & writer prototypes (for all records used in JSON)
     for each r in records:
@@ -2815,25 +3404,22 @@ function transpile_file_to_result(path: String) -> TranspileResult:
 
     # Function bodies
     define emitted_fns: List<String> as empty List<String>
-    for each m_path in full_col.order:
-        define m_node_opt: Optional<Node> as parse_file(m_path)
-        if m_node_opt is not nothing:
-            define m_root: Node as value of m_node_opt
-            for each ms in m_root.children:
-                if ms.kind == "function":
-                    define fn_name: String as ms.value
-                    define already_emitted: Bool as false
-                    for each ef in emitted_fns:
-                        if ef == fn_name:
-                            set already_emitted to true
-                            break
-                    if not already_emitted:
-                        append fn_name to emitted_fns
-                        define sub_res: StmtResult as transpile_stmt(ms, symbols, records, functions, 0)
-                        if length of string sub_res.error > 0:
-                            return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
-                        for each l in sub_res.lines:
-                            append l to out_lines
+    for each m_root in parsed_roots:
+        for each ms in m_root.children:
+            if ms.kind == "function":
+                define fn_name: String as ms.value
+                define already_emitted: Bool as false
+                for each ef in emitted_fns:
+                    if ef == fn_name:
+                        set already_emitted to true
+                        break
+                if not already_emitted:
+                    append fn_name to emitted_fns
+                    define sub_res: StmtResult as transpile_stmt(ms, symbols, records, functions, 0)
+                    if length of string sub_res.error > 0:
+                        return TranspileResult(c_source="", used_modules=used_modules, error=sub_res.error, error_line=sub_res.error_line)
+                    for each l in sub_res.lines:
+                        append l to out_lines
 
     # Main function
     define has_tests: Bool as false
