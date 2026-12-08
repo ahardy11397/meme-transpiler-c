@@ -18,6 +18,9 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <time.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 // String builder
 typedef struct {
@@ -31,6 +34,7 @@ static inline _MemeSB _meme_sb_new(void) {
     sb.cap = 64;
     sb.len = 0;
     sb.data = (char*)malloc(sb.cap);
+    if (!sb.data) { printf("Error: out of memory\n"); exit(1); }
     sb.data[0] = '\0';
     return sb;
 }
@@ -38,9 +42,20 @@ static inline _MemeSB _meme_sb_new(void) {
 static inline void _meme_sb_append(_MemeSB* sb, const char* s) {
     if (!s) return;
     size_t slen = strlen(s);
-    if (sb->len + slen + 1 > sb->cap) {
-        sb->cap = (sb->len + slen + 1) * 2;
-        sb->data = (char*)realloc(sb->data, sb->cap);
+    if (slen > SIZE_MAX - 1 || sb->len > SIZE_MAX - 1 - slen) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    size_t needed = sb->len + slen + 1;
+    if (needed > sb->cap) {
+        size_t ncap = (needed <= SIZE_MAX / 2) ? (needed * 2) : needed;
+        char* nb = (char*)realloc(sb->data, ncap);
+        if (!nb) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        sb->data = nb;
+        sb->cap = ncap;
     }
     memcpy(sb->data + sb->len, s, slen);
     sb->len += slen;
@@ -48,9 +63,21 @@ static inline void _meme_sb_append(_MemeSB* sb, const char* s) {
 }
 
 static inline void _meme_sb_append_char(_MemeSB* sb, char c) {
-    if (sb->len + 2 > sb->cap) {
-        sb->cap = (sb->cap + 2) * 2;
-        sb->data = (char*)realloc(sb->data, sb->cap);
+    if (sb->len > SIZE_MAX - 2) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    size_t needed = sb->len + 2;
+    if (needed > sb->cap) {
+        size_t ncap = (sb->cap <= SIZE_MAX / 2) ? (sb->cap * 2) : needed;
+        if (ncap < needed) ncap = needed;
+        char* nb = (char*)realloc(sb->data, ncap);
+        if (!nb) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        sb->data = nb;
+        sb->cap = ncap;
     }
     sb->data[sb->len++] = c;
     sb->data[sb->len] = '\0';
@@ -123,6 +150,7 @@ static inline const char* _meme_trim(const char* s) {
     while (b > a && isspace((unsigned char)s[b - 1])) b--;
     size_t len = b - a;
     char* res = (char*)malloc(len + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     memcpy(res, s + a, len);
     res[len] = '\0';
     return res;
@@ -439,6 +467,26 @@ static inline const char* _meme_sha256(const char* s) {
     return res;
 }
 
+static inline bool _meme_has_symlink_ancestor(const char* p) {
+    if (!p || p[0] == '\0') return false;
+    size_t plen = strlen(p);
+    char* buf = (char*)malloc(plen + 1);
+    if (!buf) { printf("Error: out of memory\n"); exit(1); }
+    memcpy(buf, p, plen + 1);
+    for (size_t i = 0; i < plen; i++) {
+        if (buf[i] == '/' && i > 0 && buf[i - 1] != '/') {
+            buf[i] = '\0';
+            struct stat lst;
+            if (lstat(buf, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                free(buf);
+                return true;
+            }
+            buf[i] = '/';
+        }
+    }
+    free(buf);
+    return false;
+}
 static inline const char* _meme_resolve_path(const char* path) {
     const char* p = _meme_trim(path);
     struct stat st;
@@ -447,8 +495,10 @@ static inline const char* _meme_resolve_path(const char* path) {
     if (sd) {
         const char* sds = _meme_trim(sd);
         if (strlen(sds) > 0) {
-            char* cand = (char*)malloc(strlen(sds) + strlen(p) + 2);
-            sprintf(cand, "%s/%s", sds, p);
+            size_t ccap = strlen(sds) + strlen(p) + 2;
+            char* cand = (char*)malloc(ccap);
+            if (!cand) { printf("Error: out of memory\n"); exit(1); }
+            snprintf(cand, ccap, "%s/%s", sds, p);
             if (stat(cand, &st) == 0) return cand;
         }
     }
@@ -460,70 +510,68 @@ static inline bool _meme_file_exists(const char* path) {
     if (stat(rp, &st) != 0) return false;
     return S_ISREG(st.st_mode);
 }
-static inline const char* _meme_read_file_string(const char* path) {
+static inline bool _meme_try_read_file_raw(const char* path, char** out, size_t* out_len) {
     const char* rp = _meme_resolve_path(path);
+    int fd = open(rp, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return false;
     struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
-    FILE* f = fopen(rp, "rb");
-    if (!f) {
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) {
-        fclose(f);
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { close(fd); return false; }
+    FILE* f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     size_t sz = (size_t)st.st_size;
     char* buf = (char*)malloc(sz + 1);
-    if (!buf) {
-        fclose(f);
-        printf("Error reading file: %s\n", path);
+    if (!buf) { fclose(f); return false; }
+    size_t n = fread(buf, 1, sz, f);
+    int rerr = ferror(f);
+    fclose(f);
+    if (rerr) { free(buf); return false; }
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    *out = buf;
+    return true;
+}
+static inline bool _meme_try_read_file_string(const char* path, char** out) {
+    return _meme_try_read_file_raw(path, out, NULL);
+}
+static inline const char* _meme_read_file_string(const char* path) {
+    char* buf = NULL;
+    if (!_meme_try_read_file_string(path, &buf)) {
+        printf("Error reading file: %s\n", path ? path : "");
         exit(1);
     }
-    size_t n = fread(buf, 1, sz, f);
-    fclose(f);
-    buf[n] = '\0';
     return buf;
 }
-static unsigned long _meme_tmp_seq = 0;
 static inline void _meme_write_file(const char* path, const char* content) {
     const char* p = _meme_trim(path);
-    if (!p || p[0] == '\0') {
-        printf("Error writing file: %s\n", path);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     const char* slash = strrchr(p, '/');
     size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;
-    size_t p_len = strlen(p);
-    char* tmp_path = (char*)malloc(p_len + 64);
+    char* tmp_path = (char*)malloc(dir_len + 32);
     if (!tmp_path) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
-    int fd = -1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        _meme_tmp_seq++;
-        if (dir_len > 0) {
-            memcpy(tmp_path, p, dir_len);
-            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        } else {
-            snprintf(tmp_path, p_len + 64, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fd >= 0 || errno != EEXIST) break;
+    if (dir_len > 0) memcpy(tmp_path, p, dir_len);
+    memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0 && fchmod(fd, 0644) != 0) {
+        close(fd); unlink(tmp_path); fd = -1;
     }
     if (fd < 0) {
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (content) {
@@ -536,7 +584,7 @@ static inline void _meme_write_file(const char* path, const char* content) {
                 close(fd);
                 unlink(tmp_path);
                 free(tmp_path);
-                printf("Error writing file: %s\n", path);
+                printf("Error writing file: %s\n", path ? path : "");
                 exit(1);
             }
             off += (size_t)w;
@@ -545,39 +593,48 @@ static inline void _meme_write_file(const char* path, const char* content) {
     if (close(fd) != 0) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (rename(tmp_path, p) != 0) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     free(tmp_path);
 }
 static inline void _meme_append_file(const char* path, const char* content) {
     const char* p = _meme_trim(path);
-    if (!p || p[0] == '\0') {
-        printf("Error writing file: %s\n", path);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
-    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        printf("Error writing file: %s\n", path ? path : "");
+        exit(1);
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     if (content) {
         size_t len = strlen(content);
         size_t off = 0;
@@ -586,62 +643,65 @@ static inline void _meme_append_file(const char* path, const char* content) {
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
                 close(fd);
-                printf("Error writing file: %s\n", path);
+                printf("Error writing file: %s\n", path ? path : "");
                 exit(1);
             }
             off += (size_t)w;
         }
     }
     if (close(fd) != 0) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
 }
 static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const char* err_verb, const char* orig_src) {
-    struct stat st;
-    if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
-        exit(1);
-    }
     const char* p = _meme_trim(dst);
-    if (!p || p[0] == '\0') {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
-    FILE* fin = fopen(rsrc, "rb");
+    int fin_fd = open(rsrc, O_RDONLY | O_NONBLOCK);
+    if (fin_fd < 0) {
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
+        exit(1);
+    }
+    struct stat st;
+    if (fstat(fin_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fin_fd);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
+        exit(1);
+    }
+    int fl = fcntl(fin_fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fin_fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE* fin = fdopen(fin_fd, "rb");
     if (!fin) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        close(fin_fd);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     const char* slash = strrchr(p, '/');
     size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;
-    size_t p_len = strlen(p);
-    char* tmp_path = (char*)malloc(p_len + 64);
+    char* tmp_path = (char*)malloc(dir_len + 32);
     if (!tmp_path) {
         fclose(fin);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
-    int fd = -1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        _meme_tmp_seq++;
-        if (dir_len > 0) {
-            memcpy(tmp_path, p, dir_len);
-            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        } else {
-            snprintf(tmp_path, p_len + 64, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fd >= 0 || errno != EEXIST) break;
+    if (dir_len > 0) memcpy(tmp_path, p, dir_len);
+    memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0 && fchmod(fd, 0644) != 0) {
+        close(fd); unlink(tmp_path); fd = -1;
     }
     if (fd < 0) {
         free(tmp_path); fclose(fin);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     char buf[8192];
@@ -653,7 +713,7 @@ static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const 
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
                 fclose(fin); close(fd); unlink(tmp_path); free(tmp_path);
-                printf("Error %s file: %s\n", err_verb, orig_src);
+                printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
                 exit(1);
             }
             off += (size_t)w;
@@ -663,17 +723,17 @@ static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const 
     fclose(fin);
     if (rerr || close(fd) != 0) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     if (rename(tmp_path, p) != 0) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     free(tmp_path);
@@ -683,37 +743,55 @@ static inline void _meme_copy_file(const char* src, const char* dst) {
 }
 static inline void _meme_move_file(const char* src, const char* dst) {
     const char* rsrc = _meme_trim(src);
+    if (!rsrc || rsrc[0] == '\0' || _meme_has_symlink_ancestor(rsrc)) {
+        printf("Error moving file: %s\n", src ? src : "");
+        exit(1);
+    }
     struct stat st;
     if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error moving file: %s\n", src);
+        printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
     const char* target = _meme_trim(dst);
+    size_t t_len = strlen(target);
     struct stat lst;
-    if (!target || target[0] == '\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
-        printf("Error moving file: %s\n", src);
+    if (!target || target[0] == '\0' || target[t_len - 1] == '/' || _meme_has_symlink_ancestor(target) || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
+        printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
     if (rename(rsrc, target) != 0) {
-        _meme_copy_file_raw(rsrc, dst, "moving", src);
-        unlink(rsrc);
+        if (errno != EXDEV) {
+            printf("Error moving file: %s\n", src ? src : "");
+            exit(1);
+        }
+        _meme_copy_file_raw(rsrc, target, "moving", src);
+        if (unlink(rsrc) != 0) {
+            printf("Error moving file: %s\n", src ? src : "");
+            exit(1);
+        }
     }
 }
 static inline void _meme_rename_file(const char* path, const char* new_name) {
     const char* p = _meme_trim(path);
+    if (!p || p[0] == '\0' || _meme_has_symlink_ancestor(p)) {
+        printf("Error renaming file: %s\n", path ? path : "");
+        exit(1);
+    }
     struct stat st;
     if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error renaming file: %s\n", path);
+        printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
     const char* nn = _meme_trim(new_name);
-    const char* last_slash_nn = strrchr(nn, '/');
-    if (last_slash_nn) nn = last_slash_nn + 1;
+    if (!nn || nn[0] == '\0' || strcmp(nn, ".") == 0 || strcmp(nn, "..") == 0 || strchr(nn, '/') != NULL || strchr(nn, '\\') != NULL) {
+        printf("Error renaming file: %s\n", path ? path : "");
+        exit(1);
+    }
     const char* last_slash_p = strrchr(p, '/');
     size_t nn_len = strlen(nn);
     size_t tcap = (last_slash_p ? (size_t)(last_slash_p - p) + 1 : 0) + nn_len + 1;
     char* target = (char*)malloc(tcap);
-    if (!target) { printf("Error renaming file: %s\n", path); exit(1); }
+    if (!target) { printf("Error renaming file: %s\n", path ? path : ""); exit(1); }
     if (last_slash_p) {
         size_t dir_len = (size_t)(last_slash_p - p);
         memcpy(target, p, dir_len);
@@ -725,24 +803,38 @@ static inline void _meme_rename_file(const char* path, const char* new_name) {
     struct stat lst;
     if (target[0] == '\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
         free(target);
-        printf("Error renaming file: %s\n", path);
+        printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
     if (rename(p, target) != 0) {
+        if (errno != EXDEV) {
+            free(target);
+            printf("Error renaming file: %s\n", path ? path : "");
+            exit(1);
+        }
         _meme_copy_file_raw(p, target, "renaming", path);
-        unlink(p);
+        if (unlink(p) != 0) {
+            free(target);
+            printf("Error renaming file: %s\n", path ? path : "");
+            exit(1);
+        }
     }
     free(target);
 }
 static inline void _meme_delete_file(const char* path) {
     const char* p = _meme_trim(path);
-    struct stat st;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error deleting file: %s\n", path);
+    size_t p_len = p ? strlen(p) : 0;
+    if (!p || p_len == 0 || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error deleting file: %s\n", path ? path : "");
+        exit(1);
+    }
+    struct stat lst;
+    if (lstat(p, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+        printf("Error deleting file: %s\n", path ? path : "");
         exit(1);
     }
     if (unlink(p) != 0) {
-        printf("Error deleting file: %s\n", path);
+        printf("Error deleting file: %s\n", path ? path : "");
         exit(1);
     }
 }
@@ -750,23 +842,34 @@ static inline void _meme_create_directory(const char* path) {
     const char* p = _meme_trim(path);
     size_t plen = strlen(p);
     if (plen == 0) return;
+    if (_meme_has_symlink_ancestor(p)) {
+        printf("Error creating directory: %s\n", path ? path : "");
+        exit(1);
+    }
     char* tmp = (char*)malloc(plen + 1);
-    if (!tmp) { printf("Error creating directory: %s\n", path); exit(1); }
+    if (!tmp) { printf("Error creating directory: %s\n", path ? path : ""); exit(1); }
     memcpy(tmp, p, plen + 1);
     size_t len = plen;
-    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    while (len > 1 && tmp[len - 1] == '/') { tmp[--len] = '\0'; }
     for (char* s = tmp + 1; *s; s++) {
-        if (*s == '/') {
+        if (*s == '/' && s > tmp && s[-1] != '/') {
             *s = '\0';
-            mkdir(tmp, 0777);
+            if (mkdir(tmp, 0755) != 0) {
+                struct stat lst;
+                if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+                    free(tmp);
+                    printf("Error creating directory: %s\n", path ? path : "");
+                    exit(1);
+                }
+            }
             *s = '/';
         }
     }
-    if (mkdir(tmp, 0777) != 0 && errno != EEXIST) {
-        struct stat st;
-        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (mkdir(tmp, 0755) != 0) {
+        struct stat lst;
+        if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
             free(tmp);
-            printf("Error creating directory: %s\n", path);
+            printf("Error creating directory: %s\n", path ? path : "");
             exit(1);
         }
     }
@@ -782,30 +885,6 @@ static inline int _meme_strcasecmp(const char* s1, const char* s2) {
         s1++; s2++;
     }
     return tolower((unsigned char)*s1) - tolower((unsigned char)*s2);
-}
-static inline char* _meme_read_line(const char* prompt) {
-    const char* q = getenv("MEME_QUIET_PROMPTS");
-    bool quiet = false;
-    if (q) {
-        if (strcmp(q, "1") == 0 || _meme_strcasecmp(q, "true") == 0 || _meme_strcasecmp(q, "yes") == 0) quiet = true;
-    }
-    if (prompt && prompt[0] != '\0' && !quiet) {
-        printf("%s", prompt);
-        fflush(stdout);
-    }
-    char buf[4096];
-    if (!fgets(buf, sizeof(buf), stdin)) {
-        char* empty = (char*)malloc(1);
-        empty[0] = '\0';
-        return empty;
-    }
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
-        buf[--len] = '\0';
-    }
-    char* res = (char*)malloc(len + 1);
-    memcpy(res, buf, len + 1);
-    return res;
 }
 static inline int64_t _meme_parse_int(const char* s) {
     if (!s) {
@@ -911,19 +990,32 @@ static inline void _meme_append_utf8(_MemeSB* sb, unsigned int cp) {
         _meme_sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));
     }
 }
-static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {
-        char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path); _meme_json_fail(buf);
+static inline void _meme_push_json_tok(_MemeJsonTok** toks, size_t* count, size_t* cap, _MemeJsonKind kind, char* s, bool b) {
+    if (*count >= *cap) {
+        if (*cap > SIZE_MAX / 2 / sizeof(_MemeJsonTok)) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        size_t ncap = (*cap) * 2;
+        _MemeJsonTok* nt = (_MemeJsonTok*)realloc(*toks, sizeof(_MemeJsonTok) * ncap);
+        if (!nt) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        *toks = nt;
+        *cap = ncap;
     }
-    FILE* f = fopen(rp, "rb");
-    if (!f) { char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path); _meme_json_fail(buf); }
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); _meme_json_fail("file too large"); }
-    size_t sz = (size_t)st.st_size;
-    char* raw = (char*)malloc(sz + 1);
-    if (!raw) { fclose(f); _meme_json_fail("out of memory"); }
-    size_t n = fread(raw, 1, sz, f); fclose(f); raw[n] = '\0';
+    (*toks)[*count].kind = kind;
+    (*toks)[*count].s = s;
+    (*toks)[*count].b = b;
+    (*count)++;
+}
+static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {
+    char* raw = NULL;
+    size_t n = 0;
+    if (!_meme_try_read_file_raw(path, &raw, &n)) {
+        char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path ? path : ""); _meme_json_fail(buf);
+    }
     size_t i = 0;
     while (i < n && isspace((unsigned char)raw[i])) i++;
     if (i >= n || raw[i] != '[') _meme_json_fail("expected JSON array");
@@ -932,11 +1024,12 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
     size_t cap = 16;
     size_t count = 0;
     _MemeJsonTok* toks = (_MemeJsonTok*)malloc(sizeof(_MemeJsonTok) * cap);
-    if (!toks) _meme_json_fail("out of memory");
+    if (!toks) { printf("Error: out of memory\n"); exit(1); }
     if (i < n && raw[i] == ']') {
         i++;
         while (i < n && isspace((unsigned char)raw[i])) i++;
         if (i != n) _meme_json_fail("trailing data after JSON array");
+        free(raw);
         *out_tokens = toks;
         return 0;
     }
@@ -960,7 +1053,7 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
                         case 'r': _meme_sb_append_char(&sb, '\r'); break;
                         case 't': _meme_sb_append_char(&sb, '\t'); break;
                         case 'u': {
-                            if (i + 4 >= n) _meme_json_fail("invalid unicode escape");
+                            if (n - i <= 4) _meme_json_fail("invalid unicode escape");
                             char hex[5] = { raw[i+1], raw[i+2], raw[i+3], raw[i+4], '\0' };
                             char* hend = NULL;
                             unsigned long cp = strtoul(hex, &hend, 16);
@@ -978,8 +1071,7 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
             }
             if (i >= n || raw[i] != '"') _meme_json_fail("unterminated string literal");
             i++;
-            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail("out of memory"); toks = tmp_t; }
-            toks[count].kind = _MEME_JSON_STR; toks[count].s = sb.data; toks[count].b = false; count++;
+            _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_STR, sb.data, false);
         } else {
             size_t start = i;
             while (i < n && !isspace((unsigned char)raw[i]) && raw[i] != ',' && raw[i] != ']') {
@@ -990,19 +1082,19 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
             }
             if (i == start) _meme_json_fail("expected element");
             size_t tlen = i - start;
+            if (tlen > SIZE_MAX - 1) { printf("Error: out of memory\n"); exit(1); }
             char* tok = (char*)malloc(tlen + 1);
-            if (!tok) _meme_json_fail("out of memory");
+            if (!tok) { printf("Error: out of memory\n"); exit(1); }
             memcpy(tok, raw + start, tlen);
             tok[tlen] = '\0';
-            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail("out of memory"); toks = tmp_t; }
             if (strcmp(tok, "true") == 0) {
-                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = true; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, true);
             } else if (strcmp(tok, "false") == 0) {
-                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = false; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, false);
             } else if (strcmp(tok, "null") == 0) {
                 _meme_json_fail("JSON null is not allowed");
             } else {
-                toks[count].kind = _MEME_JSON_NUM; toks[count].s = tok; toks[count].b = false; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_NUM, tok, false);
             }
         }
         while (i < n && isspace((unsigned char)raw[i])) i++;
@@ -1012,10 +1104,12 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
     }
     while (i < n && isspace((unsigned char)raw[i])) i++;
     if (i != n) _meme_json_fail("trailing data after JSON array");
+    free(raw);
     *out_tokens = toks;
     return count;
 }
 
+typedef struct ProcessResult ProcessResult;
 typedef struct Node Node;
 typedef struct Token Token;
 typedef struct ParseExprResult ParseExprResult;
@@ -1031,35 +1125,52 @@ typedef struct InferResult InferResult;
 typedef struct CheckStmtResult CheckStmtResult;
 typedef struct VerifyResult VerifyResult;
 typedef struct ModuleExports ModuleExports;
+typedef struct LoadModuleResult LoadModuleResult;
+typedef struct ScopedVerifyResult ScopedVerifyResult;
 // List<Int>
 typedef struct {
     int64_t* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Int;
 // List<Float>
 typedef struct {
     double* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Float;
 // List<String>
 typedef struct {
     const char** data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_String;
 // List<Bool>
 typedef struct {
     bool* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Bool;
 // Optional<String>
 typedef struct {
     bool present;
     const char* value;
 } meme_opt_String;
+// Optional<List<String>>
+typedef struct {
+    bool present;
+    meme_list_String value;
+} meme_opt_List_String;
+// Set<String>
+typedef struct {
+    const char** data;
+    int64_t len;
+    int64_t cap;
+} meme_set_String;
 // Optional<Node>
 typedef struct {
     bool present;
@@ -1070,18 +1181,14 @@ typedef struct {
     Node* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Node;
-// Set<String>
-typedef struct {
-    const char** data;
-    int64_t len;
-    int64_t cap;
-} meme_set_String;
 // List<Token>
 typedef struct {
     Token* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Token;
 // Optional<List<Token>>
 typedef struct {
@@ -1093,37 +1200,50 @@ typedef struct {
     Line* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Line;
 // List<FieldDef>
 typedef struct {
     FieldDef* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_FieldDef;
 // List<TypeError>
 typedef struct {
     TypeError* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_TypeError;
 // List<VarSymbol>
 typedef struct {
     VarSymbol* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_VarSymbol;
 // List<RecordDef>
 typedef struct {
     RecordDef* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_RecordDef;
 // List<FnDef>
 typedef struct {
     FnDef* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_FnDef;
+// List<ModuleExports>
+typedef struct {
+    ModuleExports* data;
+    int64_t len;
+    int64_t cap;
+    int64_t* rc;
+} meme_list_ModuleExports;
 // Optional<RecordDef>
 typedef struct {
     bool present;
@@ -1134,12 +1254,16 @@ typedef struct {
     bool present;
     FnDef* value;
 } meme_opt_FnDef;
-// List<ModuleExports>
+// Optional<ProcessResult>
 typedef struct {
-    ModuleExports* data;
-    int64_t len;
-    int64_t cap;
-} meme_list_ModuleExports;
+    bool present;
+    ProcessResult* value;
+} meme_opt_ProcessResult;
+struct ProcessResult {
+    int64_t exit_code;
+    const char* meme_stdout;
+    const char* meme_stderr;
+};
 struct Node {
     const char* kind;
     const char* value;
@@ -1216,9 +1340,18 @@ struct ModuleExports {
     meme_list_FnDef functions;
     meme_list_TypeError errors;
 };
+struct LoadModuleResult {
+    ModuleExports exports;
+    meme_list_ModuleExports cache;
+};
+struct ScopedVerifyResult {
+    VerifyResult res;
+    meme_list_ModuleExports cache;
+};
 static inline meme_list_Int _meme_list_Int_new(void);
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items);
 static inline meme_list_Int _meme_list_Int_copy(meme_list_Int l);
+static inline void _meme_list_Int_detach(meme_list_Int* l);
 static inline void _meme_list_Int_append(meme_list_Int* l, int64_t val);
 static inline void _meme_list_Int_insert(meme_list_Int* l, int64_t idx, int64_t val);
 static inline int64_t _meme_list_Int_get(meme_list_Int l, int64_t idx);
@@ -1232,6 +1365,7 @@ static inline void _meme_list_Int_sort(meme_list_Int* l, bool desc);
 static inline meme_list_Float _meme_list_Float_new(void);
 static inline meme_list_Float _meme_list_Float_create(int64_t count, double const* items);
 static inline meme_list_Float _meme_list_Float_copy(meme_list_Float l);
+static inline void _meme_list_Float_detach(meme_list_Float* l);
 static inline void _meme_list_Float_append(meme_list_Float* l, double val);
 static inline void _meme_list_Float_insert(meme_list_Float* l, int64_t idx, double val);
 static inline double _meme_list_Float_get(meme_list_Float l, int64_t idx);
@@ -1245,6 +1379,7 @@ static inline void _meme_list_Float_sort(meme_list_Float* l, bool desc);
 static inline meme_list_String _meme_list_String_new(void);
 static inline meme_list_String _meme_list_String_create(int64_t count, const char* const* items);
 static inline meme_list_String _meme_list_String_copy(meme_list_String l);
+static inline void _meme_list_String_detach(meme_list_String* l);
 static inline void _meme_list_String_append(meme_list_String* l, const char* val);
 static inline void _meme_list_String_insert(meme_list_String* l, int64_t idx, const char* val);
 static inline const char* _meme_list_String_get(meme_list_String l, int64_t idx);
@@ -1258,6 +1393,7 @@ static inline void _meme_list_String_sort(meme_list_String* l, bool desc);
 static inline meme_list_Bool _meme_list_Bool_new(void);
 static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* items);
 static inline meme_list_Bool _meme_list_Bool_copy(meme_list_Bool l);
+static inline void _meme_list_Bool_detach(meme_list_Bool* l);
 static inline void _meme_list_Bool_append(meme_list_Bool* l, bool val);
 static inline void _meme_list_Bool_insert(meme_list_Bool* l, int64_t idx, bool val);
 static inline bool _meme_list_Bool_get(meme_list_Bool l, int64_t idx);
@@ -1273,6 +1409,11 @@ static inline const char* _meme_opt_String_unwrap(meme_opt_String opt);
 static inline meme_opt_String _meme_opt_String_copy(meme_opt_String opt);
 static inline const char* _meme_fmt_opt_String(meme_opt_String opt);
 static inline bool _meme_opt_String_eq(meme_opt_String a, meme_opt_String b);
+static inline meme_opt_List_String _meme_opt_List_String_some(meme_list_String val);
+static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String opt);
+static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_String opt);
+static inline const char* _meme_fmt_opt_List_String(meme_opt_List_String opt);
+static inline bool _meme_opt_List_String_eq(meme_opt_List_String a, meme_opt_List_String b);
 static inline meme_opt_Node _meme_opt_Node_some(Node val);
 static inline Node _meme_opt_Node_unwrap(meme_opt_Node opt);
 static inline meme_opt_Node _meme_opt_Node_copy(meme_opt_Node opt);
@@ -1281,6 +1422,7 @@ static inline bool _meme_opt_Node_eq(meme_opt_Node a, meme_opt_Node b);
 static inline meme_list_Node _meme_list_Node_new(void);
 static inline meme_list_Node _meme_list_Node_create(int64_t count, Node const* items);
 static inline meme_list_Node _meme_list_Node_copy(meme_list_Node l);
+static inline void _meme_list_Node_detach(meme_list_Node* l);
 static inline void _meme_list_Node_append(meme_list_Node* l, Node val);
 static inline void _meme_list_Node_insert(meme_list_Node* l, int64_t idx, Node val);
 static inline Node _meme_list_Node_get(meme_list_Node l, int64_t idx);
@@ -1299,6 +1441,7 @@ static inline bool _meme_set_String_eq(meme_set_String a, meme_set_String b);
 static inline meme_list_Token _meme_list_Token_new(void);
 static inline meme_list_Token _meme_list_Token_create(int64_t count, Token const* items);
 static inline meme_list_Token _meme_list_Token_copy(meme_list_Token l);
+static inline void _meme_list_Token_detach(meme_list_Token* l);
 static inline void _meme_list_Token_append(meme_list_Token* l, Token val);
 static inline void _meme_list_Token_insert(meme_list_Token* l, int64_t idx, Token val);
 static inline Token _meme_list_Token_get(meme_list_Token l, int64_t idx);
@@ -1315,6 +1458,7 @@ static inline bool _meme_opt_List_Token_eq(meme_opt_List_Token a, meme_opt_List_
 static inline meme_list_Line _meme_list_Line_new(void);
 static inline meme_list_Line _meme_list_Line_create(int64_t count, Line const* items);
 static inline meme_list_Line _meme_list_Line_copy(meme_list_Line l);
+static inline void _meme_list_Line_detach(meme_list_Line* l);
 static inline void _meme_list_Line_append(meme_list_Line* l, Line val);
 static inline void _meme_list_Line_insert(meme_list_Line* l, int64_t idx, Line val);
 static inline Line _meme_list_Line_get(meme_list_Line l, int64_t idx);
@@ -1326,6 +1470,7 @@ static inline bool _meme_list_Line_eq(meme_list_Line a, meme_list_Line b);
 static inline meme_list_FieldDef _meme_list_FieldDef_new(void);
 static inline meme_list_FieldDef _meme_list_FieldDef_create(int64_t count, FieldDef const* items);
 static inline meme_list_FieldDef _meme_list_FieldDef_copy(meme_list_FieldDef l);
+static inline void _meme_list_FieldDef_detach(meme_list_FieldDef* l);
 static inline void _meme_list_FieldDef_append(meme_list_FieldDef* l, FieldDef val);
 static inline void _meme_list_FieldDef_insert(meme_list_FieldDef* l, int64_t idx, FieldDef val);
 static inline FieldDef _meme_list_FieldDef_get(meme_list_FieldDef l, int64_t idx);
@@ -1337,6 +1482,7 @@ static inline bool _meme_list_FieldDef_eq(meme_list_FieldDef a, meme_list_FieldD
 static inline meme_list_TypeError _meme_list_TypeError_new(void);
 static inline meme_list_TypeError _meme_list_TypeError_create(int64_t count, TypeError const* items);
 static inline meme_list_TypeError _meme_list_TypeError_copy(meme_list_TypeError l);
+static inline void _meme_list_TypeError_detach(meme_list_TypeError* l);
 static inline void _meme_list_TypeError_append(meme_list_TypeError* l, TypeError val);
 static inline void _meme_list_TypeError_insert(meme_list_TypeError* l, int64_t idx, TypeError val);
 static inline TypeError _meme_list_TypeError_get(meme_list_TypeError l, int64_t idx);
@@ -1348,6 +1494,7 @@ static inline bool _meme_list_TypeError_eq(meme_list_TypeError a, meme_list_Type
 static inline meme_list_VarSymbol _meme_list_VarSymbol_new(void);
 static inline meme_list_VarSymbol _meme_list_VarSymbol_create(int64_t count, VarSymbol const* items);
 static inline meme_list_VarSymbol _meme_list_VarSymbol_copy(meme_list_VarSymbol l);
+static inline void _meme_list_VarSymbol_detach(meme_list_VarSymbol* l);
 static inline void _meme_list_VarSymbol_append(meme_list_VarSymbol* l, VarSymbol val);
 static inline void _meme_list_VarSymbol_insert(meme_list_VarSymbol* l, int64_t idx, VarSymbol val);
 static inline VarSymbol _meme_list_VarSymbol_get(meme_list_VarSymbol l, int64_t idx);
@@ -1359,6 +1506,7 @@ static inline bool _meme_list_VarSymbol_eq(meme_list_VarSymbol a, meme_list_VarS
 static inline meme_list_RecordDef _meme_list_RecordDef_new(void);
 static inline meme_list_RecordDef _meme_list_RecordDef_create(int64_t count, RecordDef const* items);
 static inline meme_list_RecordDef _meme_list_RecordDef_copy(meme_list_RecordDef l);
+static inline void _meme_list_RecordDef_detach(meme_list_RecordDef* l);
 static inline void _meme_list_RecordDef_append(meme_list_RecordDef* l, RecordDef val);
 static inline void _meme_list_RecordDef_insert(meme_list_RecordDef* l, int64_t idx, RecordDef val);
 static inline RecordDef _meme_list_RecordDef_get(meme_list_RecordDef l, int64_t idx);
@@ -1370,6 +1518,7 @@ static inline bool _meme_list_RecordDef_eq(meme_list_RecordDef a, meme_list_Reco
 static inline meme_list_FnDef _meme_list_FnDef_new(void);
 static inline meme_list_FnDef _meme_list_FnDef_create(int64_t count, FnDef const* items);
 static inline meme_list_FnDef _meme_list_FnDef_copy(meme_list_FnDef l);
+static inline void _meme_list_FnDef_detach(meme_list_FnDef* l);
 static inline void _meme_list_FnDef_append(meme_list_FnDef* l, FnDef val);
 static inline void _meme_list_FnDef_insert(meme_list_FnDef* l, int64_t idx, FnDef val);
 static inline FnDef _meme_list_FnDef_get(meme_list_FnDef l, int64_t idx);
@@ -1378,6 +1527,18 @@ static inline void _meme_list_FnDef_remove(meme_list_FnDef* l, int64_t idx);
 static inline void _meme_list_FnDef_remove_last(meme_list_FnDef* l);
 static inline const char* _meme_fmt_list_FnDef(meme_list_FnDef l);
 static inline bool _meme_list_FnDef_eq(meme_list_FnDef a, meme_list_FnDef b);
+static inline meme_list_ModuleExports _meme_list_ModuleExports_new(void);
+static inline meme_list_ModuleExports _meme_list_ModuleExports_create(int64_t count, ModuleExports const* items);
+static inline meme_list_ModuleExports _meme_list_ModuleExports_copy(meme_list_ModuleExports l);
+static inline void _meme_list_ModuleExports_detach(meme_list_ModuleExports* l);
+static inline void _meme_list_ModuleExports_append(meme_list_ModuleExports* l, ModuleExports val);
+static inline void _meme_list_ModuleExports_insert(meme_list_ModuleExports* l, int64_t idx, ModuleExports val);
+static inline ModuleExports _meme_list_ModuleExports_get(meme_list_ModuleExports l, int64_t idx);
+static inline void _meme_list_ModuleExports_set(meme_list_ModuleExports* l, int64_t idx, ModuleExports val);
+static inline void _meme_list_ModuleExports_remove(meme_list_ModuleExports* l, int64_t idx);
+static inline void _meme_list_ModuleExports_remove_last(meme_list_ModuleExports* l);
+static inline const char* _meme_fmt_list_ModuleExports(meme_list_ModuleExports l);
+static inline bool _meme_list_ModuleExports_eq(meme_list_ModuleExports a, meme_list_ModuleExports b);
 static inline meme_opt_RecordDef _meme_opt_RecordDef_some(RecordDef val);
 static inline RecordDef _meme_opt_RecordDef_unwrap(meme_opt_RecordDef opt);
 static inline meme_opt_RecordDef _meme_opt_RecordDef_copy(meme_opt_RecordDef opt);
@@ -1388,17 +1549,14 @@ static inline FnDef _meme_opt_FnDef_unwrap(meme_opt_FnDef opt);
 static inline meme_opt_FnDef _meme_opt_FnDef_copy(meme_opt_FnDef opt);
 static inline const char* _meme_fmt_opt_FnDef(meme_opt_FnDef opt);
 static inline bool _meme_opt_FnDef_eq(meme_opt_FnDef a, meme_opt_FnDef b);
-static inline meme_list_ModuleExports _meme_list_ModuleExports_new(void);
-static inline meme_list_ModuleExports _meme_list_ModuleExports_create(int64_t count, ModuleExports const* items);
-static inline meme_list_ModuleExports _meme_list_ModuleExports_copy(meme_list_ModuleExports l);
-static inline void _meme_list_ModuleExports_append(meme_list_ModuleExports* l, ModuleExports val);
-static inline void _meme_list_ModuleExports_insert(meme_list_ModuleExports* l, int64_t idx, ModuleExports val);
-static inline ModuleExports _meme_list_ModuleExports_get(meme_list_ModuleExports l, int64_t idx);
-static inline void _meme_list_ModuleExports_set(meme_list_ModuleExports* l, int64_t idx, ModuleExports val);
-static inline void _meme_list_ModuleExports_remove(meme_list_ModuleExports* l, int64_t idx);
-static inline void _meme_list_ModuleExports_remove_last(meme_list_ModuleExports* l);
-static inline const char* _meme_fmt_list_ModuleExports(meme_list_ModuleExports l);
-static inline bool _meme_list_ModuleExports_eq(meme_list_ModuleExports a, meme_list_ModuleExports b);
+static inline meme_opt_ProcessResult _meme_opt_ProcessResult_some(ProcessResult val);
+static inline ProcessResult _meme_opt_ProcessResult_unwrap(meme_opt_ProcessResult opt);
+static inline meme_opt_ProcessResult _meme_opt_ProcessResult_copy(meme_opt_ProcessResult opt);
+static inline const char* _meme_fmt_opt_ProcessResult(meme_opt_ProcessResult opt);
+static inline bool _meme_opt_ProcessResult_eq(meme_opt_ProcessResult a, meme_opt_ProcessResult b);
+static inline bool ProcessResult_eq(ProcessResult a, ProcessResult b);
+static inline ProcessResult ProcessResult_copy(ProcessResult r);
+static inline const char* _meme_fmt_ProcessResult(ProcessResult r);
 static inline bool Node_eq(Node a, Node b);
 static inline Node Node_copy(Node r);
 static inline const char* _meme_fmt_Node(Node r);
@@ -1444,6 +1602,12 @@ static inline const char* _meme_fmt_VerifyResult(VerifyResult r);
 static inline bool ModuleExports_eq(ModuleExports a, ModuleExports b);
 static inline ModuleExports ModuleExports_copy(ModuleExports r);
 static inline const char* _meme_fmt_ModuleExports(ModuleExports r);
+static inline bool LoadModuleResult_eq(LoadModuleResult a, LoadModuleResult b);
+static inline LoadModuleResult LoadModuleResult_copy(LoadModuleResult r);
+static inline const char* _meme_fmt_LoadModuleResult(LoadModuleResult r);
+static inline bool ScopedVerifyResult_eq(ScopedVerifyResult a, ScopedVerifyResult b);
+static inline ScopedVerifyResult ScopedVerifyResult_copy(ScopedVerifyResult r);
+static inline const char* _meme_fmt_ScopedVerifyResult(ScopedVerifyResult r);
 static inline meme_list_Int _meme_read_json_list_int(const char* path) {
     _MemeJsonTok* toks = NULL;
     size_t n = _meme_parse_json_tokens(path, &toks);
@@ -1552,12 +1716,12 @@ static inline meme_list_String _meme_list_files(const char* path) {
     const char* rpath = _meme_resolve_path(path);
     struct stat st;
     if (stat(rpath, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        printf("Error listing directory: %s\n", path);
+        printf("Error listing directory: %s\n", path ? path : "");
         exit(1);
     }
     DIR* d = opendir(rpath);
     if (!d) {
-        printf("Error listing directory: %s\n", path);
+        printf("Error listing directory: %s\n", path ? path : "");
         exit(1);
     }
     meme_list_String res = _meme_list_String_new();
@@ -1566,6 +1730,7 @@ static inline meme_list_String _meme_list_files(const char* path) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         size_t elen = strlen(ent->d_name);
         char* item = (char*)malloc(elen + 1);
+        if (!item) { closedir(d); printf("Error: out of memory\n"); exit(1); }
         memcpy(item, ent->d_name, elen + 1);
         _meme_list_String_append(&res, item);
     }
@@ -1576,30 +1741,15 @@ static inline meme_list_String _meme_list_files(const char* path) {
     return res;
 }
 static inline meme_opt_String _meme_read_file_string_opt(const char* path) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return (meme_opt_String){0};
-    FILE* f = fopen(rp, "rb");
-    if (!f) return (meme_opt_String){0};
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); return (meme_opt_String){0}; }
-    size_t sz = (size_t)st.st_size;
-    char* buf = (char*)malloc(sz + 1);
-    if (!buf) { fclose(f); return (meme_opt_String){0}; }
-    size_t n = fread(buf, 1, sz, f);
-    fclose(f);
-    buf[n] = '\0';
+    char* buf = NULL;
+    if (!_meme_try_read_file_string(path, &buf)) return (meme_opt_String){0};
     return (meme_opt_String){ .present = true, .value = buf };
 }
-static inline meme_list_String _meme_read_file_lines(const char* path) {
-    const char* raw = _meme_read_file_string(path);
+static inline meme_list_String _meme_split_lines(const char* raw) {
     meme_list_String res = _meme_list_String_new();
-    if (!raw || strlen(raw) == 0) {
-        return res;
-    }
+    if (!raw || raw[0] == '\0') return res;
     size_t len = strlen(raw);
-    if (len > 0 && raw[len - 1] == '\n') {
-        len--;
-    }
+    if (len > 0 && raw[len - 1] == '\n') len--;
     const char* p = raw;
     const char* end = raw + len;
     while (p <= end) {
@@ -1615,10 +1765,30 @@ static inline meme_list_String _meme_read_file_lines(const char* path) {
     }
     return res;
 }
+static inline meme_list_String _meme_read_file_lines(const char* path) {
+    return _meme_split_lines(_meme_read_file_string(path));
+}
+static inline meme_opt_List_String _meme_read_file_lines_opt(const char* path) {
+    meme_opt_String o = _meme_read_file_string_opt(path);
+    if (!o.present) return (meme_opt_List_String){0};
+    return (meme_opt_List_String){ .present = true, .value = _meme_split_lines(o.value) };
+}
+static inline meme_opt_String _meme_env_var(const char* name) {
+    if (!name) return (meme_opt_String){0};
+    const char* val = getenv(name);
+    if (val != NULL) {
+        size_t vn = strlen(val);
+        char* copy = (char*)malloc(vn + 1);
+        if (!copy) { printf("Error: out of memory\n"); exit(1); }
+        memcpy(copy, val, vn + 1);
+        return (meme_opt_String){ .present = true, .value = copy };
+    }
+    return (meme_opt_String){0};
+}
 
 static inline meme_list_Int _meme_list_Int_new(void) {
     meme_list_Int l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items) {
@@ -1626,30 +1796,69 @@ static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* 
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (int64_t*)malloc(sizeof(int64_t) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(int64_t) * count); }
     return l;
 }
 static inline meme_list_Int _meme_list_Int_copy(meme_list_Int l) {
-    meme_list_Int res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (int64_t*)malloc(sizeof(int64_t) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(int64_t) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Int_detach(meme_list_Int* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        int64_t* nd = (int64_t*)malloc(sizeof(int64_t) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(int64_t) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Int_append(meme_list_Int* l, int64_t val) {
+    _meme_list_Int_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (int64_t*)realloc(l->data, sizeof(int64_t) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+        int64_t* nd = (int64_t*)realloc(l->data, sizeof(int64_t) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Int_insert(meme_list_Int* l, int64_t idx, int64_t val) {
+    _meme_list_Int_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (int64_t*)realloc(l->data, sizeof(int64_t) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+        int64_t* nd = (int64_t*)realloc(l->data, sizeof(int64_t) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1667,6 +1876,7 @@ static inline void _meme_list_Int_set(meme_list_Int* l, int64_t idx, int64_t val
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Int_remove(meme_list_Int* l, int64_t idx) {
@@ -1674,6 +1884,7 @@ static inline void _meme_list_Int_remove(meme_list_Int* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1682,6 +1893,7 @@ static inline void _meme_list_Int_remove_last(meme_list_Int* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Int(meme_list_Int l) {
@@ -1718,13 +1930,16 @@ static void _meme_merge_sort_Int(int64_t* arr, int64_t* temp, int64_t left, int6
 }
 static inline void _meme_list_Int_sort(meme_list_Int* l, bool desc) {
     if (l->len <= 1) return;
-    int64_t* temp = (int64_t*)malloc(sizeof(int64_t) * l->len);
+    _meme_list_Int_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+    int64_t* temp = (int64_t*)malloc(sizeof(int64_t) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Int(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_Float _meme_list_Float_new(void) {
     meme_list_Float l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Float _meme_list_Float_create(int64_t count, double const* items) {
@@ -1732,30 +1947,69 @@ static inline meme_list_Float _meme_list_Float_create(int64_t count, double cons
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (double*)malloc(sizeof(double) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(double) * count); }
     return l;
 }
 static inline meme_list_Float _meme_list_Float_copy(meme_list_Float l) {
-    meme_list_Float res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (double*)malloc(sizeof(double) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(double) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Float_detach(meme_list_Float* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        double* nd = (double*)malloc(sizeof(double) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(double) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Float_append(meme_list_Float* l, double val) {
+    _meme_list_Float_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (double*)realloc(l->data, sizeof(double) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+        double* nd = (double*)realloc(l->data, sizeof(double) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Float_insert(meme_list_Float* l, int64_t idx, double val) {
+    _meme_list_Float_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (double*)realloc(l->data, sizeof(double) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+        double* nd = (double*)realloc(l->data, sizeof(double) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1773,6 +2027,7 @@ static inline void _meme_list_Float_set(meme_list_Float* l, int64_t idx, double 
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Float_remove(meme_list_Float* l, int64_t idx) {
@@ -1780,6 +2035,7 @@ static inline void _meme_list_Float_remove(meme_list_Float* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1788,6 +2044,7 @@ static inline void _meme_list_Float_remove_last(meme_list_Float* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Float(meme_list_Float l) {
@@ -1824,13 +2081,16 @@ static void _meme_merge_sort_Float(double* arr, double* temp, int64_t left, int6
 }
 static inline void _meme_list_Float_sort(meme_list_Float* l, bool desc) {
     if (l->len <= 1) return;
-    double* temp = (double*)malloc(sizeof(double) * l->len);
+    _meme_list_Float_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+    double* temp = (double*)malloc(sizeof(double) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Float(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_String _meme_list_String_new(void) {
     meme_list_String l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_String _meme_list_String_create(int64_t count, const char* const* items) {
@@ -1838,30 +2098,69 @@ static inline meme_list_String _meme_list_String_create(int64_t count, const cha
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (const char**)malloc(sizeof(const char*) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(const char*) * count); }
     return l;
 }
 static inline meme_list_String _meme_list_String_copy(meme_list_String l) {
-    meme_list_String res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (const char**)malloc(sizeof(const char*) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(const char*) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_String_detach(meme_list_String* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        const char** nd = (const char**)malloc(sizeof(const char*) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(const char*) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_String_append(meme_list_String* l, const char* val) {
+    _meme_list_String_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (const char**)realloc(l->data, sizeof(const char*) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)realloc(l->data, sizeof(const char*) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_String_insert(meme_list_String* l, int64_t idx, const char* val) {
+    _meme_list_String_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (const char**)realloc(l->data, sizeof(const char*) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)realloc(l->data, sizeof(const char*) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1879,6 +2178,7 @@ static inline void _meme_list_String_set(meme_list_String* l, int64_t idx, const
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_String_remove(meme_list_String* l, int64_t idx) {
@@ -1886,6 +2186,7 @@ static inline void _meme_list_String_remove(meme_list_String* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1894,6 +2195,7 @@ static inline void _meme_list_String_remove_last(meme_list_String* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_String(meme_list_String l) {
@@ -1930,13 +2232,16 @@ static void _meme_merge_sort_String(const char** arr, const char** temp, int64_t
 }
 static inline void _meme_list_String_sort(meme_list_String* l, bool desc) {
     if (l->len <= 1) return;
-    const char** temp = (const char**)malloc(sizeof(const char*) * l->len);
+    _meme_list_String_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+    const char** temp = (const char**)malloc(sizeof(const char*) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_String(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_Bool _meme_list_Bool_new(void) {
     meme_list_Bool l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* items) {
@@ -1944,30 +2249,69 @@ static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* i
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (bool*)malloc(sizeof(bool) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(bool) * count); }
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_copy(meme_list_Bool l) {
-    meme_list_Bool res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (bool*)malloc(sizeof(bool) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(bool) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Bool_detach(meme_list_Bool* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        bool* nd = (bool*)malloc(sizeof(bool) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(bool) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Bool_append(meme_list_Bool* l, bool val) {
+    _meme_list_Bool_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (bool*)realloc(l->data, sizeof(bool) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+        bool* nd = (bool*)realloc(l->data, sizeof(bool) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Bool_insert(meme_list_Bool* l, int64_t idx, bool val) {
+    _meme_list_Bool_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (bool*)realloc(l->data, sizeof(bool) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+        bool* nd = (bool*)realloc(l->data, sizeof(bool) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1985,6 +2329,7 @@ static inline void _meme_list_Bool_set(meme_list_Bool* l, int64_t idx, bool val)
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Bool_remove(meme_list_Bool* l, int64_t idx) {
@@ -1992,6 +2337,7 @@ static inline void _meme_list_Bool_remove(meme_list_Bool* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2000,6 +2346,7 @@ static inline void _meme_list_Bool_remove_last(meme_list_Bool* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Bool(meme_list_Bool l) {
@@ -2036,7 +2383,10 @@ static void _meme_merge_sort_Bool(bool* arr, bool* temp, int64_t left, int64_t r
 }
 static inline void _meme_list_Bool_sort(meme_list_Bool* l, bool desc) {
     if (l->len <= 1) return;
-    bool* temp = (bool*)malloc(sizeof(bool) * l->len);
+    _meme_list_Bool_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+    bool* temp = (bool*)malloc(sizeof(bool) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Bool(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
@@ -2067,6 +2417,34 @@ static inline bool _meme_opt_String_eq(meme_opt_String a, meme_opt_String b) {
     if (a.present != b.present) return false;
     if (!a.present) return true;
     return (strcmp(a.value ? a.value : "", b.value ? b.value : "") == 0);
+}
+static inline meme_opt_List_String _meme_opt_List_String_some(meme_list_String val) {
+    meme_opt_List_String o;
+    o.present = true; o.value = val;
+    return o;
+}
+static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String opt) {
+    if (!opt.present) {
+        printf("Unwrap failed: Optional value is nothing\n");
+        exit(1);
+    }
+    return opt.value;
+}
+static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_String opt) {
+    if (!opt.present) return opt;
+    meme_opt_List_String res;
+    res.present = true;
+    res.value = _meme_list_String_copy(opt.value);
+    return res;
+}
+static inline const char* _meme_fmt_opt_List_String(meme_opt_List_String opt) {
+    if (opt.present) return _meme_fmt_list_String(opt.value);
+    return "None";
+}
+static inline bool _meme_opt_List_String_eq(meme_opt_List_String a, meme_opt_List_String b) {
+    if (a.present != b.present) return false;
+    if (!a.present) return true;
+    return _meme_list_String_eq(a.value, b.value);
 }
 static inline meme_opt_Node _meme_opt_Node_some(Node val) {
     meme_opt_Node o;
@@ -2107,7 +2485,7 @@ static inline bool _meme_opt_Node_eq(meme_opt_Node a, meme_opt_Node b) {
 }
 static inline meme_list_Node _meme_list_Node_new(void) {
     meme_list_Node l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Node _meme_list_Node_create(int64_t count, Node const* items) {
@@ -2115,32 +2493,71 @@ static inline meme_list_Node _meme_list_Node_create(int64_t count, Node const* i
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (Node*)malloc(sizeof(Node) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(Node) * count); }
     return l;
 }
 static inline meme_list_Node _meme_list_Node_copy(meme_list_Node l) {
-    meme_list_Node res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (Node*)malloc(sizeof(Node) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = Node_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Node_detach(meme_list_Node* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        Node* nd = (Node*)malloc(sizeof(Node) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = Node_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_Node_append(meme_list_Node* l, Node val) {
+    _meme_list_Node_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Node*)realloc(l->data, sizeof(Node) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Node))) { printf("Error: out of memory\n"); exit(1); }
+        Node* nd = (Node*)realloc(l->data, sizeof(Node) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Node_insert(meme_list_Node* l, int64_t idx, Node val) {
+    _meme_list_Node_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Node*)realloc(l->data, sizeof(Node) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Node))) { printf("Error: out of memory\n"); exit(1); }
+        Node* nd = (Node*)realloc(l->data, sizeof(Node) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2158,6 +2575,7 @@ static inline void _meme_list_Node_set(meme_list_Node* l, int64_t idx, Node val)
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Node_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Node_remove(meme_list_Node* l, int64_t idx) {
@@ -2165,6 +2583,7 @@ static inline void _meme_list_Node_remove(meme_list_Node* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Node_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2173,6 +2592,7 @@ static inline void _meme_list_Node_remove_last(meme_list_Node* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Node_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Node(meme_list_Node l) {
@@ -2212,8 +2632,13 @@ static inline void _meme_set_String_add(meme_set_String* s, const char* val) {
     if (idx >= 0) return;
     int64_t ins = -1 - idx;
     if (s->len >= s->cap) {
-        s->cap = s->cap == 0 ? 4 : s->cap * 2;
-        s->data = (const char**)realloc(s->data, sizeof(const char*) * s->cap);
+        if (s->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = s->cap == 0 ? 4 : s->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)realloc(s->data, sizeof(const char*) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        s->data = nd;
+        s->cap = ncap;
     }
     for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];
     s->data[ins] = val;
@@ -2232,7 +2657,9 @@ static inline meme_set_String _meme_set_String_copy(meme_set_String s) {
     meme_set_String res;
     res.len = s.len;
     res.cap = s.len > 0 ? s.len : 4;
-    res.data = (const char**)malloc(sizeof(const char*) * res.cap);
+    if ((uint64_t)res.cap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+    res.data = (const char**)malloc(sizeof(const char*) * (size_t)res.cap);
+    if (!res.data) { printf("Error: out of memory\n"); exit(1); }
     if (s.len > 0 && s.data) { memcpy(res.data, s.data, sizeof(const char*) * s.len); }
     return res;
 }
@@ -2255,7 +2682,7 @@ static inline bool _meme_set_String_eq(meme_set_String a, meme_set_String b) {
 }
 static inline meme_list_Token _meme_list_Token_new(void) {
     meme_list_Token l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Token _meme_list_Token_create(int64_t count, Token const* items) {
@@ -2263,32 +2690,71 @@ static inline meme_list_Token _meme_list_Token_create(int64_t count, Token const
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (Token*)malloc(sizeof(Token) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(Token) * count); }
     return l;
 }
 static inline meme_list_Token _meme_list_Token_copy(meme_list_Token l) {
-    meme_list_Token res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (Token*)malloc(sizeof(Token) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = Token_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Token_detach(meme_list_Token* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        Token* nd = (Token*)malloc(sizeof(Token) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = Token_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_Token_append(meme_list_Token* l, Token val) {
+    _meme_list_Token_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Token*)realloc(l->data, sizeof(Token) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Token))) { printf("Error: out of memory\n"); exit(1); }
+        Token* nd = (Token*)realloc(l->data, sizeof(Token) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Token_insert(meme_list_Token* l, int64_t idx, Token val) {
+    _meme_list_Token_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Token*)realloc(l->data, sizeof(Token) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Token))) { printf("Error: out of memory\n"); exit(1); }
+        Token* nd = (Token*)realloc(l->data, sizeof(Token) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2306,6 +2772,7 @@ static inline void _meme_list_Token_set(meme_list_Token* l, int64_t idx, Token v
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Token_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Token_remove(meme_list_Token* l, int64_t idx) {
@@ -2313,6 +2780,7 @@ static inline void _meme_list_Token_remove(meme_list_Token* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Token_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2321,6 +2789,7 @@ static inline void _meme_list_Token_remove_last(meme_list_Token* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Token_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Token(meme_list_Token l) {
@@ -2370,7 +2839,7 @@ static inline bool _meme_opt_List_Token_eq(meme_opt_List_Token a, meme_opt_List_
 }
 static inline meme_list_Line _meme_list_Line_new(void) {
     meme_list_Line l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Line _meme_list_Line_create(int64_t count, Line const* items) {
@@ -2378,32 +2847,71 @@ static inline meme_list_Line _meme_list_Line_create(int64_t count, Line const* i
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (Line*)malloc(sizeof(Line) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(Line) * count); }
     return l;
 }
 static inline meme_list_Line _meme_list_Line_copy(meme_list_Line l) {
-    meme_list_Line res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (Line*)malloc(sizeof(Line) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = Line_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Line_detach(meme_list_Line* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        Line* nd = (Line*)malloc(sizeof(Line) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = Line_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_Line_append(meme_list_Line* l, Line val) {
+    _meme_list_Line_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Line*)realloc(l->data, sizeof(Line) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Line))) { printf("Error: out of memory\n"); exit(1); }
+        Line* nd = (Line*)realloc(l->data, sizeof(Line) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Line_insert(meme_list_Line* l, int64_t idx, Line val) {
+    _meme_list_Line_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (Line*)realloc(l->data, sizeof(Line) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(Line))) { printf("Error: out of memory\n"); exit(1); }
+        Line* nd = (Line*)realloc(l->data, sizeof(Line) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2421,6 +2929,7 @@ static inline void _meme_list_Line_set(meme_list_Line* l, int64_t idx, Line val)
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Line_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Line_remove(meme_list_Line* l, int64_t idx) {
@@ -2428,6 +2937,7 @@ static inline void _meme_list_Line_remove(meme_list_Line* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Line_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2436,6 +2946,7 @@ static inline void _meme_list_Line_remove_last(meme_list_Line* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Line_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Line(meme_list_Line l) {
@@ -2457,7 +2968,7 @@ static inline bool _meme_list_Line_eq(meme_list_Line a, meme_list_Line b) {
 }
 static inline meme_list_FieldDef _meme_list_FieldDef_new(void) {
     meme_list_FieldDef l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_FieldDef _meme_list_FieldDef_create(int64_t count, FieldDef const* items) {
@@ -2465,32 +2976,71 @@ static inline meme_list_FieldDef _meme_list_FieldDef_create(int64_t count, Field
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (FieldDef*)malloc(sizeof(FieldDef) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(FieldDef) * count); }
     return l;
 }
 static inline meme_list_FieldDef _meme_list_FieldDef_copy(meme_list_FieldDef l) {
-    meme_list_FieldDef res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (FieldDef*)malloc(sizeof(FieldDef) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = FieldDef_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_FieldDef_detach(meme_list_FieldDef* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        FieldDef* nd = (FieldDef*)malloc(sizeof(FieldDef) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = FieldDef_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_FieldDef_append(meme_list_FieldDef* l, FieldDef val) {
+    _meme_list_FieldDef_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (FieldDef*)realloc(l->data, sizeof(FieldDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(FieldDef))) { printf("Error: out of memory\n"); exit(1); }
+        FieldDef* nd = (FieldDef*)realloc(l->data, sizeof(FieldDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_FieldDef_insert(meme_list_FieldDef* l, int64_t idx, FieldDef val) {
+    _meme_list_FieldDef_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (FieldDef*)realloc(l->data, sizeof(FieldDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(FieldDef))) { printf("Error: out of memory\n"); exit(1); }
+        FieldDef* nd = (FieldDef*)realloc(l->data, sizeof(FieldDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2508,6 +3058,7 @@ static inline void _meme_list_FieldDef_set(meme_list_FieldDef* l, int64_t idx, F
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FieldDef_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_FieldDef_remove(meme_list_FieldDef* l, int64_t idx) {
@@ -2515,6 +3066,7 @@ static inline void _meme_list_FieldDef_remove(meme_list_FieldDef* l, int64_t idx
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FieldDef_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2523,6 +3075,7 @@ static inline void _meme_list_FieldDef_remove_last(meme_list_FieldDef* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FieldDef_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_FieldDef(meme_list_FieldDef l) {
@@ -2544,7 +3097,7 @@ static inline bool _meme_list_FieldDef_eq(meme_list_FieldDef a, meme_list_FieldD
 }
 static inline meme_list_TypeError _meme_list_TypeError_new(void) {
     meme_list_TypeError l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_TypeError _meme_list_TypeError_create(int64_t count, TypeError const* items) {
@@ -2552,32 +3105,71 @@ static inline meme_list_TypeError _meme_list_TypeError_create(int64_t count, Typ
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (TypeError*)malloc(sizeof(TypeError) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(TypeError) * count); }
     return l;
 }
 static inline meme_list_TypeError _meme_list_TypeError_copy(meme_list_TypeError l) {
-    meme_list_TypeError res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (TypeError*)malloc(sizeof(TypeError) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = TypeError_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_TypeError_detach(meme_list_TypeError* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        TypeError* nd = (TypeError*)malloc(sizeof(TypeError) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = TypeError_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_TypeError_append(meme_list_TypeError* l, TypeError val) {
+    _meme_list_TypeError_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (TypeError*)realloc(l->data, sizeof(TypeError) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(TypeError))) { printf("Error: out of memory\n"); exit(1); }
+        TypeError* nd = (TypeError*)realloc(l->data, sizeof(TypeError) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_TypeError_insert(meme_list_TypeError* l, int64_t idx, TypeError val) {
+    _meme_list_TypeError_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (TypeError*)realloc(l->data, sizeof(TypeError) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(TypeError))) { printf("Error: out of memory\n"); exit(1); }
+        TypeError* nd = (TypeError*)realloc(l->data, sizeof(TypeError) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2595,6 +3187,7 @@ static inline void _meme_list_TypeError_set(meme_list_TypeError* l, int64_t idx,
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_TypeError_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_TypeError_remove(meme_list_TypeError* l, int64_t idx) {
@@ -2602,6 +3195,7 @@ static inline void _meme_list_TypeError_remove(meme_list_TypeError* l, int64_t i
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_TypeError_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2610,6 +3204,7 @@ static inline void _meme_list_TypeError_remove_last(meme_list_TypeError* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_TypeError_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_TypeError(meme_list_TypeError l) {
@@ -2631,7 +3226,7 @@ static inline bool _meme_list_TypeError_eq(meme_list_TypeError a, meme_list_Type
 }
 static inline meme_list_VarSymbol _meme_list_VarSymbol_new(void) {
     meme_list_VarSymbol l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_VarSymbol _meme_list_VarSymbol_create(int64_t count, VarSymbol const* items) {
@@ -2639,32 +3234,71 @@ static inline meme_list_VarSymbol _meme_list_VarSymbol_create(int64_t count, Var
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (VarSymbol*)malloc(sizeof(VarSymbol) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(VarSymbol) * count); }
     return l;
 }
 static inline meme_list_VarSymbol _meme_list_VarSymbol_copy(meme_list_VarSymbol l) {
-    meme_list_VarSymbol res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (VarSymbol*)malloc(sizeof(VarSymbol) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = VarSymbol_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_VarSymbol_detach(meme_list_VarSymbol* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        VarSymbol* nd = (VarSymbol*)malloc(sizeof(VarSymbol) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = VarSymbol_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_VarSymbol_append(meme_list_VarSymbol* l, VarSymbol val) {
+    _meme_list_VarSymbol_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (VarSymbol*)realloc(l->data, sizeof(VarSymbol) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(VarSymbol))) { printf("Error: out of memory\n"); exit(1); }
+        VarSymbol* nd = (VarSymbol*)realloc(l->data, sizeof(VarSymbol) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_VarSymbol_insert(meme_list_VarSymbol* l, int64_t idx, VarSymbol val) {
+    _meme_list_VarSymbol_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (VarSymbol*)realloc(l->data, sizeof(VarSymbol) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(VarSymbol))) { printf("Error: out of memory\n"); exit(1); }
+        VarSymbol* nd = (VarSymbol*)realloc(l->data, sizeof(VarSymbol) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2682,6 +3316,7 @@ static inline void _meme_list_VarSymbol_set(meme_list_VarSymbol* l, int64_t idx,
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_VarSymbol_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_VarSymbol_remove(meme_list_VarSymbol* l, int64_t idx) {
@@ -2689,6 +3324,7 @@ static inline void _meme_list_VarSymbol_remove(meme_list_VarSymbol* l, int64_t i
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_VarSymbol_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2697,6 +3333,7 @@ static inline void _meme_list_VarSymbol_remove_last(meme_list_VarSymbol* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_VarSymbol_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_VarSymbol(meme_list_VarSymbol l) {
@@ -2718,7 +3355,7 @@ static inline bool _meme_list_VarSymbol_eq(meme_list_VarSymbol a, meme_list_VarS
 }
 static inline meme_list_RecordDef _meme_list_RecordDef_new(void) {
     meme_list_RecordDef l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_RecordDef _meme_list_RecordDef_create(int64_t count, RecordDef const* items) {
@@ -2726,32 +3363,71 @@ static inline meme_list_RecordDef _meme_list_RecordDef_create(int64_t count, Rec
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (RecordDef*)malloc(sizeof(RecordDef) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(RecordDef) * count); }
     return l;
 }
 static inline meme_list_RecordDef _meme_list_RecordDef_copy(meme_list_RecordDef l) {
-    meme_list_RecordDef res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (RecordDef*)malloc(sizeof(RecordDef) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = RecordDef_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_RecordDef_detach(meme_list_RecordDef* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        RecordDef* nd = (RecordDef*)malloc(sizeof(RecordDef) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = RecordDef_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_RecordDef_append(meme_list_RecordDef* l, RecordDef val) {
+    _meme_list_RecordDef_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (RecordDef*)realloc(l->data, sizeof(RecordDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(RecordDef))) { printf("Error: out of memory\n"); exit(1); }
+        RecordDef* nd = (RecordDef*)realloc(l->data, sizeof(RecordDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_RecordDef_insert(meme_list_RecordDef* l, int64_t idx, RecordDef val) {
+    _meme_list_RecordDef_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (RecordDef*)realloc(l->data, sizeof(RecordDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(RecordDef))) { printf("Error: out of memory\n"); exit(1); }
+        RecordDef* nd = (RecordDef*)realloc(l->data, sizeof(RecordDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2769,6 +3445,7 @@ static inline void _meme_list_RecordDef_set(meme_list_RecordDef* l, int64_t idx,
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_RecordDef_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_RecordDef_remove(meme_list_RecordDef* l, int64_t idx) {
@@ -2776,6 +3453,7 @@ static inline void _meme_list_RecordDef_remove(meme_list_RecordDef* l, int64_t i
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_RecordDef_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2784,6 +3462,7 @@ static inline void _meme_list_RecordDef_remove_last(meme_list_RecordDef* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_RecordDef_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_RecordDef(meme_list_RecordDef l) {
@@ -2805,7 +3484,7 @@ static inline bool _meme_list_RecordDef_eq(meme_list_RecordDef a, meme_list_Reco
 }
 static inline meme_list_FnDef _meme_list_FnDef_new(void) {
     meme_list_FnDef l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_FnDef _meme_list_FnDef_create(int64_t count, FnDef const* items) {
@@ -2813,32 +3492,71 @@ static inline meme_list_FnDef _meme_list_FnDef_create(int64_t count, FnDef const
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (FnDef*)malloc(sizeof(FnDef) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(FnDef) * count); }
     return l;
 }
 static inline meme_list_FnDef _meme_list_FnDef_copy(meme_list_FnDef l) {
-    meme_list_FnDef res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (FnDef*)malloc(sizeof(FnDef) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = FnDef_copy(l.data[i]); }
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_FnDef_detach(meme_list_FnDef* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        FnDef* nd = (FnDef*)malloc(sizeof(FnDef) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = FnDef_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
     }
-    return res;
 }
 static inline void _meme_list_FnDef_append(meme_list_FnDef* l, FnDef val) {
+    _meme_list_FnDef_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (FnDef*)realloc(l->data, sizeof(FnDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(FnDef))) { printf("Error: out of memory\n"); exit(1); }
+        FnDef* nd = (FnDef*)realloc(l->data, sizeof(FnDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_FnDef_insert(meme_list_FnDef* l, int64_t idx, FnDef val) {
+    _meme_list_FnDef_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (FnDef*)realloc(l->data, sizeof(FnDef) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(FnDef))) { printf("Error: out of memory\n"); exit(1); }
+        FnDef* nd = (FnDef*)realloc(l->data, sizeof(FnDef) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -2856,6 +3574,7 @@ static inline void _meme_list_FnDef_set(meme_list_FnDef* l, int64_t idx, FnDef v
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FnDef_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_FnDef_remove(meme_list_FnDef* l, int64_t idx) {
@@ -2863,6 +3582,7 @@ static inline void _meme_list_FnDef_remove(meme_list_FnDef* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FnDef_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -2871,6 +3591,7 @@ static inline void _meme_list_FnDef_remove_last(meme_list_FnDef* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_FnDef_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_FnDef(meme_list_FnDef l) {
@@ -2887,6 +3608,135 @@ static inline bool _meme_list_FnDef_eq(meme_list_FnDef a, meme_list_FnDef b) {
     if (a.len != b.len) return false;
     for (int64_t i = 0; i < a.len; ++i) {
         if (!FnDef_eq(a.data[i], b.data[i])) return false;
+    }
+    return true;
+}
+static inline meme_list_ModuleExports _meme_list_ModuleExports_new(void) {
+    meme_list_ModuleExports l;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
+    return l;
+}
+static inline meme_list_ModuleExports _meme_list_ModuleExports_create(int64_t count, ModuleExports const* items) {
+    meme_list_ModuleExports l;
+    l.len = count;
+    l.cap = count > 0 ? count : 4;
+    l.data = (ModuleExports*)malloc(sizeof(ModuleExports) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
+    if (count > 0 && items) { memcpy(l.data, items, sizeof(ModuleExports) * count); }
+    return l;
+}
+static inline meme_list_ModuleExports _meme_list_ModuleExports_copy(meme_list_ModuleExports l) {
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_ModuleExports_detach(meme_list_ModuleExports* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        ModuleExports* nd = (ModuleExports*)malloc(sizeof(ModuleExports) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) {
+            for (int64_t i = 0; i < l->len; ++i) { nd[i] = ModuleExports_copy(l->data[i]); }
+        }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
+}
+static inline void _meme_list_ModuleExports_append(meme_list_ModuleExports* l, ModuleExports val) {
+    _meme_list_ModuleExports_detach(l);
+    if (l->len >= l->cap) {
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(ModuleExports))) { printf("Error: out of memory\n"); exit(1); }
+        ModuleExports* nd = (ModuleExports*)realloc(l->data, sizeof(ModuleExports) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
+    }
+    l->data[l->len++] = val;
+}
+static inline void _meme_list_ModuleExports_insert(meme_list_ModuleExports* l, int64_t idx, ModuleExports val) {
+    _meme_list_ModuleExports_detach(l);
+    if (idx < 0) idx = 0;
+    if (idx > l->len) idx = l->len;
+    if (l->len >= l->cap) {
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(ModuleExports))) { printf("Error: out of memory\n"); exit(1); }
+        ModuleExports* nd = (ModuleExports*)realloc(l->data, sizeof(ModuleExports) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
+    }
+    for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
+    l->data[idx] = val;
+    l->len++;
+}
+static inline ModuleExports _meme_list_ModuleExports_get(meme_list_ModuleExports l, int64_t idx) {
+    if (idx < 0 || idx >= l.len) {
+        printf("Error: list index out of range\n");
+        exit(1);
+    }
+    return l.data[idx];
+}
+static inline void _meme_list_ModuleExports_set(meme_list_ModuleExports* l, int64_t idx, ModuleExports val) {
+    if (idx < 0 || idx >= l->len) {
+        printf("Error: list index out of range\n");
+        exit(1);
+    }
+    _meme_list_ModuleExports_detach(l);
+    l->data[idx] = val;
+}
+static inline void _meme_list_ModuleExports_remove(meme_list_ModuleExports* l, int64_t idx) {
+    if (idx < 0 || idx >= l->len) {
+        printf("Error: list index out of range\n");
+        exit(1);
+    }
+    _meme_list_ModuleExports_detach(l);
+    for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
+    l->len--;
+}
+static inline void _meme_list_ModuleExports_remove_last(meme_list_ModuleExports* l) {
+    if (l->len <= 0) {
+        printf("Error: list index out of range\n");
+        exit(1);
+    }
+    _meme_list_ModuleExports_detach(l);
+    l->len--;
+}
+static inline const char* _meme_fmt_list_ModuleExports(meme_list_ModuleExports l) {
+    _MemeSB sb = _meme_sb_new();
+    _meme_sb_append_char(&sb, '[');
+    for (int64_t i = 0; i < l.len; ++i) {
+        if (i > 0) _meme_sb_append(&sb, ", ");
+        _meme_sb_append(&sb, _meme_fmt_ModuleExports(l.data[i]));
+    }
+    _meme_sb_append_char(&sb, ']');
+    return sb.data;
+}
+static inline bool _meme_list_ModuleExports_eq(meme_list_ModuleExports a, meme_list_ModuleExports b) {
+    if (a.len != b.len) return false;
+    for (int64_t i = 0; i < a.len; ++i) {
+        if (!ModuleExports_eq(a.data[i], b.data[i])) return false;
     }
     return true;
 }
@@ -2964,92 +3814,63 @@ static inline bool _meme_opt_FnDef_eq(meme_opt_FnDef a, meme_opt_FnDef b) {
     if (a.value == NULL || b.value == NULL) return a.value == b.value;
     return FnDef_eq(*a.value, *b.value);
 }
-static inline meme_list_ModuleExports _meme_list_ModuleExports_new(void) {
-    meme_list_ModuleExports l;
-    l.data = NULL; l.len = 0; l.cap = 0;
-    return l;
+static inline meme_opt_ProcessResult _meme_opt_ProcessResult_some(ProcessResult val) {
+    meme_opt_ProcessResult o;
+    o.present = true;
+    o.value = (ProcessResult*)malloc(sizeof(ProcessResult));
+    if (!o.value) { printf("Error: out of memory\n"); exit(1); }
+    *o.value = ProcessResult_copy(val);
+    return o;
 }
-static inline meme_list_ModuleExports _meme_list_ModuleExports_create(int64_t count, ModuleExports const* items) {
-    meme_list_ModuleExports l;
-    l.len = count;
-    l.cap = count > 0 ? count : 4;
-    l.data = (ModuleExports*)malloc(sizeof(ModuleExports) * l.cap);
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(ModuleExports) * count); }
-    return l;
-}
-static inline meme_list_ModuleExports _meme_list_ModuleExports_copy(meme_list_ModuleExports l) {
-    meme_list_ModuleExports res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (ModuleExports*)malloc(sizeof(ModuleExports) * res.cap);
-    if (l.len > 0 && l.data) {
-        for (int64_t i = 0; i < l.len; ++i) { res.data[i] = ModuleExports_copy(l.data[i]); }
+static inline ProcessResult _meme_opt_ProcessResult_unwrap(meme_opt_ProcessResult opt) {
+    if (!opt.present || opt.value == NULL) {
+        printf("Unwrap failed: Optional value is nothing\n");
+        exit(1);
     }
+    return ProcessResult_copy(*opt.value);
+}
+static inline meme_opt_ProcessResult _meme_opt_ProcessResult_copy(meme_opt_ProcessResult opt) {
+    if (!opt.present || opt.value == NULL) {
+        meme_opt_ProcessResult r = {0};
+        return r;
+    }
+    meme_opt_ProcessResult res;
+    res.present = true;
+    res.value = (ProcessResult*)malloc(sizeof(ProcessResult));
+    if (!res.value) { printf("Error: out of memory\n"); exit(1); }
+    *res.value = ProcessResult_copy(*opt.value);
     return res;
 }
-static inline void _meme_list_ModuleExports_append(meme_list_ModuleExports* l, ModuleExports val) {
-    if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (ModuleExports*)realloc(l->data, sizeof(ModuleExports) * l->cap);
-    }
-    l->data[l->len++] = val;
+static inline const char* _meme_fmt_opt_ProcessResult(meme_opt_ProcessResult opt) {
+    if (opt.present && opt.value != NULL) return _meme_fmt_ProcessResult(*opt.value);
+    return "None";
 }
-static inline void _meme_list_ModuleExports_insert(meme_list_ModuleExports* l, int64_t idx, ModuleExports val) {
-    if (idx < 0) idx = 0;
-    if (idx > l->len) idx = l->len;
-    if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (ModuleExports*)realloc(l->data, sizeof(ModuleExports) * l->cap);
-    }
-    for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
-    l->data[idx] = val;
-    l->len++;
+static inline bool _meme_opt_ProcessResult_eq(meme_opt_ProcessResult a, meme_opt_ProcessResult b) {
+    if (a.present != b.present) return false;
+    if (!a.present) return true;
+    if (a.value == NULL || b.value == NULL) return a.value == b.value;
+    return ProcessResult_eq(*a.value, *b.value);
 }
-static inline ModuleExports _meme_list_ModuleExports_get(meme_list_ModuleExports l, int64_t idx) {
-    if (idx < 0 || idx >= l.len) {
-        printf("Error: list index out of range\n");
-        exit(1);
-    }
-    return l.data[idx];
+static inline bool ProcessResult_eq(ProcessResult a, ProcessResult b) {
+    return (a.exit_code == b.exit_code) && (strcmp(a.meme_stdout ? a.meme_stdout : "", b.meme_stdout ? b.meme_stdout : "") == 0) && (strcmp(a.meme_stderr ? a.meme_stderr : "", b.meme_stderr ? b.meme_stderr : "") == 0);
 }
-static inline void _meme_list_ModuleExports_set(meme_list_ModuleExports* l, int64_t idx, ModuleExports val) {
-    if (idx < 0 || idx >= l->len) {
-        printf("Error: list index out of range\n");
-        exit(1);
-    }
-    l->data[idx] = val;
+static inline ProcessResult ProcessResult_copy(ProcessResult r) {
+    ProcessResult res = r;
+    return res;
 }
-static inline void _meme_list_ModuleExports_remove(meme_list_ModuleExports* l, int64_t idx) {
-    if (idx < 0 || idx >= l->len) {
-        printf("Error: list index out of range\n");
-        exit(1);
-    }
-    for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
-    l->len--;
-}
-static inline void _meme_list_ModuleExports_remove_last(meme_list_ModuleExports* l) {
-    if (l->len <= 0) {
-        printf("Error: list index out of range\n");
-        exit(1);
-    }
-    l->len--;
-}
-static inline const char* _meme_fmt_list_ModuleExports(meme_list_ModuleExports l) {
+static inline const char* _meme_fmt_ProcessResult(ProcessResult r) {
     _MemeSB sb = _meme_sb_new();
-    _meme_sb_append_char(&sb, '[');
-    for (int64_t i = 0; i < l.len; ++i) {
-        if (i > 0) _meme_sb_append(&sb, ", ");
-        _meme_sb_append(&sb, _meme_fmt_ModuleExports(l.data[i]));
-    }
-    _meme_sb_append_char(&sb, ']');
+    _meme_sb_append(&sb, "ProcessResult(");
+    _meme_sb_append(&sb, "exit_code=");
+    _meme_sb_append(&sb, _meme_fmt_int(r.exit_code));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "stdout=");
+    _meme_sb_append(&sb, _meme_fmt_string(r.meme_stdout));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "stderr=");
+    _meme_sb_append(&sb, _meme_fmt_string(r.meme_stderr));
+    _meme_sb_append_char(&sb, ')');
     return sb.data;
-}
-static inline bool _meme_list_ModuleExports_eq(meme_list_ModuleExports a, meme_list_ModuleExports b) {
-    if (a.len != b.len) return false;
-    for (int64_t i = 0; i < a.len; ++i) {
-        if (!ModuleExports_eq(a.data[i], b.data[i])) return false;
-    }
-    return true;
 }
 static inline bool Node_eq(Node a, Node b) {
     return (strcmp(a.kind ? a.kind : "", b.kind ? b.kind : "") == 0) && (strcmp(a.value ? a.value : "", b.value ? b.value : "") == 0) && (a.line == b.line) && _meme_opt_Node_eq(a.child, b.child) && _meme_list_Node_eq(a.children, b.children);
@@ -3384,6 +4205,46 @@ static inline const char* _meme_fmt_ModuleExports(ModuleExports r) {
     _meme_sb_append_char(&sb, ')');
     return sb.data;
 }
+static inline bool LoadModuleResult_eq(LoadModuleResult a, LoadModuleResult b) {
+    return ModuleExports_eq(a.exports, b.exports) && _meme_list_ModuleExports_eq(a.cache, b.cache);
+}
+static inline LoadModuleResult LoadModuleResult_copy(LoadModuleResult r) {
+    LoadModuleResult res = r;
+    res.exports = ModuleExports_copy(r.exports);
+    res.cache = _meme_list_ModuleExports_copy(r.cache);
+    return res;
+}
+static inline const char* _meme_fmt_LoadModuleResult(LoadModuleResult r) {
+    _MemeSB sb = _meme_sb_new();
+    _meme_sb_append(&sb, "LoadModuleResult(");
+    _meme_sb_append(&sb, "exports=");
+    _meme_sb_append(&sb, _meme_fmt_ModuleExports(r.exports));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "cache=");
+    _meme_sb_append(&sb, _meme_fmt_list_ModuleExports(r.cache));
+    _meme_sb_append_char(&sb, ')');
+    return sb.data;
+}
+static inline bool ScopedVerifyResult_eq(ScopedVerifyResult a, ScopedVerifyResult b) {
+    return VerifyResult_eq(a.res, b.res) && _meme_list_ModuleExports_eq(a.cache, b.cache);
+}
+static inline ScopedVerifyResult ScopedVerifyResult_copy(ScopedVerifyResult r) {
+    ScopedVerifyResult res = r;
+    res.res = VerifyResult_copy(r.res);
+    res.cache = _meme_list_ModuleExports_copy(r.cache);
+    return res;
+}
+static inline const char* _meme_fmt_ScopedVerifyResult(ScopedVerifyResult r) {
+    _MemeSB sb = _meme_sb_new();
+    _meme_sb_append(&sb, "ScopedVerifyResult(");
+    _meme_sb_append(&sb, "res=");
+    _meme_sb_append(&sb, _meme_fmt_VerifyResult(r.res));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "cache=");
+    _meme_sb_append(&sb, _meme_fmt_list_ModuleExports(r.cache));
+    _meme_sb_append_char(&sb, ')');
+    return sb.data;
+}
 typedef enum { _MEME_J_NULL, _MEME_J_BOOL, _MEME_J_NUM, _MEME_J_STR, _MEME_J_ARR, _MEME_J_OBJ } _MemeJK;
 typedef struct _MemeJV _MemeJV;
 typedef struct { char* key; _MemeJV* val; } _MemeJField;
@@ -3605,25 +4466,14 @@ static const _MemeJV* _meme_jv_find_field(const _MemeJV* obj, const char* key) {
 }
 
 static _MemeJV* _meme_read_json_file(const char* path) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
-    FILE* fp = fopen(rp, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
-    if (sz < 0 || sz == LONG_MAX || (uint64_t)sz >= (uint64_t)SIZE_MAX) { fclose(fp); return NULL; }
-    char* buf = (char*)malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }
-    fclose(fp);
-    buf[(size_t)sz] = '\0';
+    char* buf = NULL;
+    size_t sz = 0;
+    if (!_meme_try_read_file_raw(path, &buf, &sz)) return NULL;
     size_t i = 0;
     _MemeJV* root = NULL;
     if (!_meme_parse_jv(buf, &i, &root, 0)) { free(buf); return NULL; }
     _meme_skip_ws(buf, &i);
-    if (buf[i] != '\0') { _meme_free_jv(root); free(buf); return NULL; }
+    if (i != sz || buf[i] != '\0') { _meme_free_jv(root); free(buf); return NULL; }
     free(buf);
     return root;
 }
@@ -3648,7 +4498,15 @@ static inline char* _meme_format_json_float(double v) {
 static inline char* _meme_escape_json_str(const char* s) {
     if (!s) s = "";
     size_t len = strlen(s);
+    if (len > (SIZE_MAX - 3) / 6) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
     char* buf = (char*)malloc(len * 6 + 3);
+    if (!buf) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
     char* p = buf;
     *p++ = '"';
     for (size_t i = 0; i < len; i++) {
@@ -3667,6 +4525,303 @@ static inline char* _meme_escape_json_str(const char* s) {
     *p++ = '"';
     *p = '\0';
     return buf;
+}
+
+static inline meme_opt_List_String _meme_read_json_list_string_opt(const char* path) {
+    _MemeJV* root = _meme_read_json_file(path);
+    if (!root || root->kind != _MEME_J_ARR) {
+        _meme_free_jv(root);
+        return (meme_opt_List_String){0};
+    }
+    meme_list_String list = _meme_list_String_new();
+    for (size_t i = 0; i < root->arr_len; ++i) {
+        _MemeJV* it = root->arr[i];
+        if (!it || it->kind != _MEME_J_STR) {
+            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);
+            free(list.data);
+            _meme_free_jv(root);
+            return (meme_opt_List_String){0};
+        }
+        char* s = (char*)malloc(strlen(it->str) + 1);
+        if (!s) {
+            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);
+            free(list.data);
+            _meme_free_jv(root);
+            return (meme_opt_List_String){0};
+        }
+        strcpy(s, it->str);
+        _meme_list_String_append(&list, s);
+    }
+    _meme_free_jv(root);
+    return (meme_opt_List_String){ .present = true, .value = list };
+}
+static inline meme_list_String _meme_read_json_list_string_or(const char* path, meme_list_String dflt) {
+    meme_opt_List_String o = _meme_read_json_list_string_opt(path);
+    return o.present ? o.value : dflt;
+}
+static inline char** _meme_build_c_argv(meme_list_String argv) {
+    if (argv.len <= 0 || !argv.data || !argv.data[0] || argv.data[0][0] == '\0') return NULL;
+    for (int64_t i = 0; i < argv.len; ++i) {
+        if (!argv.data[i]) return NULL;
+    }
+    if ((uint64_t)argv.len > (uint64_t)(SIZE_MAX / sizeof(char*)) - 1) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    char** c_argv = (char**)malloc(sizeof(char*) * ((size_t)argv.len + 1));
+    if (!c_argv) { printf("Error: out of memory\n"); exit(1); }
+    for (int64_t i = 0; i < argv.len; ++i) {
+        size_t slen = strlen(argv.data[i]);
+        c_argv[i] = (char*)malloc(slen + 1);
+        if (!c_argv[i]) {
+            for (int64_t j = 0; j < i; ++j) free(c_argv[j]);
+            free(c_argv);
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        memcpy(c_argv[i], argv.data[i], slen + 1);
+    }
+    c_argv[argv.len] = NULL;
+    return c_argv;
+}
+
+static inline void _meme_free_c_argv(char** c_argv) {
+    if (!c_argv) return;
+    for (size_t i = 0; c_argv[i] != NULL; ++i) free(c_argv[i]);
+    free(c_argv);
+}
+
+static inline int _meme_dup_above_stdio(int fd, bool cloexec) {
+    if (fd < 0 || fd > STDERR_FILENO) return fd;
+    int nfd = fcntl(fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return nfd;
+}
+
+static inline bool _meme_spawn_exec(
+    meme_list_String argv,
+    bool redirect_stdio,
+    int out_pipe[2],
+    int err_pipe[2],
+    int exec_pipe[2],
+    pid_t* out_pid
+) {
+    char** c_argv = _meme_build_c_argv(argv);
+    if (!c_argv) return false;
+    if (redirect_stdio) {
+        if (pipe(out_pipe) != 0) {
+            _meme_free_c_argv(c_argv);
+            return false;
+        }
+        if (pipe(err_pipe) != 0) {
+            close(out_pipe[0]); close(out_pipe[1]);
+            _meme_free_c_argv(c_argv);
+            return false;
+        }
+    }
+    if (pipe(exec_pipe) != 0) {
+        if (redirect_stdio) {
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
+        }
+        _meme_free_c_argv(c_argv);
+        return false;
+    }
+    if (fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        if (redirect_stdio) {
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
+        }
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        _meme_free_c_argv(c_argv);
+        return false;
+    }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (redirect_stdio) {
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
+        }
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        _meme_free_c_argv(c_argv);
+        return false;
+    }
+    if (pid == 0) {
+        if (redirect_stdio) {
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+        }
+        close(exec_pipe[0]);
+        if (redirect_stdio) {
+            out_pipe[1] = _meme_dup_above_stdio(out_pipe[1], false);
+            err_pipe[1] = _meme_dup_above_stdio(err_pipe[1], false);
+            exec_pipe[1] = _meme_dup_above_stdio(exec_pipe[1], true);
+            if (out_pipe[1] < 0 || err_pipe[1] < 0 || exec_pipe[1] < 0) {
+                int dup_err = errno;
+                if (exec_pipe[1] >= 0) {
+                    ssize_t ign = write(exec_pipe[1], &dup_err, sizeof(dup_err));
+                    (void)ign;
+                    close(exec_pipe[1]);
+                }
+                _exit(127);
+            }
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                if (devnull != STDIN_FILENO) {
+                    while (dup2(devnull, STDIN_FILENO) < 0 && errno == EINTR) {}
+                    close(devnull);
+                }
+            } else {
+                close(STDIN_FILENO);
+            }
+            while (dup2(out_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+            while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
+            close(out_pipe[1]);
+            close(err_pipe[1]);
+        }
+        execvp(c_argv[0], c_argv);
+        int exec_err = errno;
+        size_t woff = 0;
+        const char* ep = (const char*)&exec_err;
+        while (woff < sizeof(exec_err)) {
+            ssize_t w = write(exec_pipe[1], ep + woff, sizeof(exec_err) - woff);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            if (w == 0) break;
+            woff += (size_t)w;
+        }
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+    if (redirect_stdio) {
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+    }
+    close(exec_pipe[1]);
+    _meme_free_c_argv(c_argv);
+    *out_pid = pid;
+    return true;
+}
+
+static inline bool _meme_finish_exec(pid_t pid, int exec_read_fd, int64_t* out_exit_code) {
+    int child_exec_errno = 0;
+    size_t exec_bytes = 0;
+    char* ep_dst = (char*)&child_exec_errno;
+    while (exec_bytes < sizeof(child_exec_errno)) {
+        ssize_t er = read(exec_read_fd, ep_dst + exec_bytes, sizeof(child_exec_errno) - exec_bytes);
+        if (er < 0) { if (errno == EINTR) continue; break; }
+        if (er == 0) break;
+        exec_bytes += (size_t)er;
+    }
+    close(exec_read_fd);
+    int status = 0;
+    pid_t wp;
+    do { wp = waitpid(pid, &status, 0); } while (wp < 0 && errno == EINTR);
+    if (exec_bytes > 0 || wp < 0) return false;
+    int64_t exit_code = 1;
+    if (WIFEXITED(status)) exit_code = (int64_t)WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) exit_code = 128LL + (int64_t)WTERMSIG(status);
+    *out_exit_code = exit_code;
+    return true;
+}
+
+static inline void _meme_abort_run_command_oom(
+    pid_t pid, char* out_buf, char* err_buf, int out_fd, int err_fd, int exec_fd
+) {
+    free(out_buf);
+    free(err_buf);
+    if (out_fd >= 0) close(out_fd);
+    if (err_fd >= 0) close(err_fd);
+    if (exec_fd >= 0) close(exec_fd);
+    kill(pid, SIGKILL);
+    int st_oom = 0;
+    while (waitpid(pid, &st_oom, 0) < 0 && errno == EINTR) {}
+    printf("Error: out of memory\n");
+    exit(1);
+}
+
+static inline meme_opt_ProcessResult _meme_run_command(meme_list_String argv) {
+    int out_pipe[2], err_pipe[2], exec_pipe[2];
+    pid_t pid = -1;
+    if (!_meme_spawn_exec(argv, true, out_pipe, err_pipe, exec_pipe, &pid)) {
+        return (meme_opt_ProcessResult){0};
+    }
+    size_t out_cap = 256, out_len = 0;
+    char* out_buf = (char*)malloc(out_cap);
+    size_t err_cap = 256, err_len = 0;
+    char* err_buf = (char*)malloc(err_cap);
+    if (!out_buf || !err_buf) {
+        _meme_abort_run_command_oom(pid, out_buf, err_buf, out_pipe[0], err_pipe[0], exec_pipe[0]);
+    }
+    struct pollfd pfds[2];
+    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;
+    int open_count = 2;
+    while (open_count > 0) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (pfds[k].fd < 0) continue;
+            if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                char tmp[8192];
+                ssize_t nr;
+                do { nr = read(pfds[k].fd, tmp, sizeof(tmp)); } while (nr < 0 && errno == EINTR);
+                if (nr > 0) {
+                    size_t chunk = (size_t)nr;
+                    char** db = (k == 0) ? &out_buf : &err_buf;
+                    size_t* dl = (k == 0) ? &out_len : &err_len;
+                    size_t* dc = (k == 0) ? &out_cap : &err_cap;
+                    if (chunk > SIZE_MAX - 1 - *dl) {
+                        _meme_abort_run_command_oom(pid, out_buf, err_buf, pfds[0].fd, pfds[1].fd, exec_pipe[0]);
+                    }
+                    if (*dl + chunk + 1 > *dc) {
+                        size_t ncap = *dc;
+                        while (ncap < *dl + chunk + 1) {
+                            if (ncap > SIZE_MAX / 2) { ncap = *dl + chunk + 1; break; }
+                            ncap *= 2;
+                        }
+                        char* nb = (char*)realloc(*db, ncap);
+                        if (!nb) {
+                            _meme_abort_run_command_oom(pid, out_buf, err_buf, pfds[0].fd, pfds[1].fd, exec_pipe[0]);
+                        }
+                        *db = nb;
+                        *dc = ncap;
+                    }
+                    memcpy(*db + *dl, tmp, chunk);
+                    *dl += chunk;
+                } else {
+                    close(pfds[k].fd);
+                    pfds[k].fd = -1;
+                    open_count--;
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+    int64_t exit_code = 1;
+    if (!_meme_finish_exec(pid, exec_pipe[0], &exit_code)) {
+        free(out_buf);
+        free(err_buf);
+        return (meme_opt_ProcessResult){0};
+    }
+    out_buf[out_len] = '\0';
+    err_buf[err_len] = '\0';
+    ProcessResult* pr = (ProcessResult*)malloc(sizeof(ProcessResult));
+    if (!pr) {
+        free(out_buf); free(err_buf);
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    pr->exit_code = exit_code;
+    pr->meme_stdout = out_buf;
+    pr->meme_stderr = err_buf;
+    return (meme_opt_ProcessResult){ .present = true, .value = pr };
 }
 
 static Node make_leaf(const char*, const char*, int64_t);
@@ -3690,24 +4845,35 @@ static const char* token_error_message(meme_list_Token);
 static const char* tokens_to_string(meme_list_Token, int64_t, int64_t);
 static const char* type_tokens_to_string(meme_list_Token, int64_t, int64_t);
 static bool is_unary_case_operand_next(Token);
+static bool is_expr_stop_tok(meme_list_Token, int64_t, int64_t, bool);
+static bool has_multi_or_empty_call_args(meme_list_Token, int64_t, int64_t);
 static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token, int64_t, int64_t);
+static int64_t scan_stop_tok_end(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t, bool, bool);
 static int64_t scan_expr_tail_end(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t, bool);
 static ParseExprResult parse_parse_int_expr(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t);
 static ParseExprResult parse_replace_expr(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t);
+static ParseExprResult parse_fs_env_prefix_expr(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t, const char*, int64_t);
+static ParseExprResult parse_read_line_opt_expr(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t);
+static ParseExprResult parse_map_entries(meme_list_Token, int64_t, int64_t, int64_t);
 static int64_t find_matching_paren(meme_list_Token, int64_t, int64_t);
 static meme_list_Node parse_expr_list(meme_list_Token, int64_t, int64_t);
 static Node parse_single_record_init(meme_list_Token, int64_t, int64_t);
 static meme_list_Node parse_record_inits(meme_list_Token, int64_t, int64_t);
 static ParseExprResult parse_empty_collection(meme_list_Token, int64_t, int64_t);
+static ParseExprResult parse_primary_or_prefix(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t, bool);
+static ParseExprResult parse_operand_core(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t, bool);
 static ParseExprResult parse_postfix_operand(meme_list_Token, int64_t, int64_t, meme_list_Int, int64_t);
 static ParseExprResult parse_expr(meme_list_Token, int64_t, int64_t);
 static meme_list_Line filter_comments(meme_list_Token);
+static int64_t find_top_level_kw(meme_list_Token, int64_t, int64_t, const char*, bool);
 static meme_list_Node parse_fn_params(meme_list_Token, int64_t, int64_t);
 static Node parse_single_param(meme_list_Token, int64_t, int64_t);
 static ParseStmtListResult parse_record_fields(meme_list_Line, int64_t, int64_t, int64_t);
 static ParseStmtListResult parse_statements(meme_list_Line, int64_t, int64_t, int64_t);
 static meme_opt_Node parse_source(const char*);
 static meme_opt_Node parse_file(const char*);
+static bool is_builtin_record_name(const char*);
+static meme_list_RecordDef builtin_record_defs(void);
 static bool is_base_type(const char*);
 static bool is_numeric(const char*);
 static const char* element_type_of(const char*);
@@ -3725,8 +4891,10 @@ static bool is_declared_in_current_scope(meme_list_VarSymbol, const char*, int64
 static InferResult ok_infer(const char*);
 static InferResult err_infer(const char*, int64_t, const char*);
 static InferResult infer_expr(Node, meme_list_VarSymbol, meme_list_RecordDef, meme_list_FnDef);
+static const char* find_filter_item_var(Node, meme_list_VarSymbol);
 static bool block_returns_on_all_paths(meme_list_Node);
 static bool stmt_returns_on_all_paths(Node);
+static meme_list_TypeError validate_json_field_type(const char*, const char*, const char*, meme_list_RecordDef, meme_list_String, int64_t);
 static CheckStmtResult check_stmt(Node, meme_list_VarSymbol, meme_list_RecordDef, meme_list_FnDef, int64_t, const char*, bool);
 static const char* get_parent_dir(const char*);
 static const char* get_file_stem(const char*);
@@ -3734,8 +4902,12 @@ static bool is_valid_identifier(const char*);
 static bool is_valid_module_name(const char*);
 static const char* normalize_file_path(const char*);
 static const char* resolve_module_path(const char*, const char*);
-static ModuleExports load_module(const char*, const char*, meme_list_String, meme_list_String, int64_t, meme_list_ModuleExports);
-static VerifyResult check_file_ast_scoped(Node, const char*, meme_list_String, meme_list_String, meme_list_ModuleExports);
+static bool is_symlink_segment(const char*);
+static bool is_symlink_path(const char*);
+static LoadModuleResult load_module(const char*, const char*, meme_list_String, meme_list_String, int64_t, meme_list_ModuleExports);
+static ScopedVerifyResult check_file_ast_scoped(Node, const char*, meme_list_String, meme_list_String, meme_list_ModuleExports);
+static bool list_has_str(meme_list_String, const char*);
+static bool has_dup_error(meme_list_TypeError, const char*, const char*);
 static VerifyResult check_file_ast(Node, const char*);
 static VerifyResult verify_source(const char*, const char*);
 static VerifyResult verify_file(const char*);
@@ -4073,7 +5245,9 @@ static meme_list_Token tokenize(const char* source) {
                     }
                     col = (col + 2LL);
                     i = (i + 2LL);
-                } else if ((strcmp(c, "\n") == 0)) {
+                } else if (((strcmp(c, "\n") == 0) || (strcmp(c, "\r") == 0))) {
+                    break;
+                } else if (((_meme_number_of(c) < 32LL) && (strcmp(c, "\t") != 0))) {
                     break;
                 } else if ((strcmp(c, "\"") == 0)) {
                     col = (col + 1LL);
@@ -4293,6 +5467,81 @@ static bool is_unary_case_operand_next(Token tok) {
     return true;
 }
 
+static bool is_expr_stop_tok(meme_list_Token tokens, int64_t idx, int64_t end_pos, bool stop_or_else) {
+    (void)tokens;
+    (void)idx;
+    (void)end_pos;
+    (void)stop_or_else;
+    if ((idx >= end_pos)) {
+        return true;
+    }
+    if ((strcmp(_meme_list_Token_get(tokens, idx).kind, "string") == 0)) {
+        return false;
+    }
+    const char* kv = _meme_list_Token_get(tokens, idx).value;
+    (void)kv;
+    if (((((((((((((strcmp(kv, "==") == 0) || (strcmp(kv, "!=") == 0)) || (strcmp(kv, "<") == 0)) || (strcmp(kv, ">") == 0)) || (strcmp(kv, "<=") == 0)) || (strcmp(kv, ">=") == 0)) || (strcmp(kv, "contains") == 0)) || (strcmp(kv, "has") == 0)) || (strcmp(kv, "is") == 0)) || (strcmp(kv, "and") == 0)) || (strcmp(kv, "starts_with") == 0)) || (strcmp(kv, "ends_with") == 0))) {
+        return true;
+    }
+    if ((strcmp(kv, "or") == 0)) {
+        if (((stop_or_else || ((idx + 1LL) >= end_pos)) || (strcmp(_meme_list_Token_get(tokens, (idx + 1LL)).value, "else") != 0))) {
+            return true;
+        }
+    }
+    if ((((((strcmp(kv, "starts") == 0) || (strcmp(kv, "ends") == 0)) && ((idx + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (idx + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (idx + 1LL)).value, "with") == 0))) {
+        return true;
+    }
+    return false;
+}
+
+static bool has_multi_or_empty_call_args(meme_list_Token tokens, int64_t open_pos, int64_t end_pos) {
+    (void)tokens;
+    (void)open_pos;
+    (void)end_pos;
+    if (((open_pos >= end_pos) || (strcmp(_meme_list_Token_get(tokens, open_pos).value, "(") != 0))) {
+        return false;
+    }
+    if ((((open_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (open_pos + 1LL)).value, ")") == 0))) {
+        return true;
+    }
+    int64_t p_d = 0LL;
+    (void)p_d;
+    int64_t b_d = 0LL;
+    (void)b_d;
+    int64_t c_d = 0LL;
+    (void)c_d;
+    {
+        int64_t _start = open_pos;
+        int64_t _end = (end_pos - 1LL);
+        for (int64_t i = _start; i <= _end; ++i) {
+            (void)i;
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* tv = _meme_list_Token_get(tokens, i).value;
+                (void)tv;
+                if ((strcmp(tv, "(") == 0)) {
+                    p_d = (p_d + 1LL);
+                } else if ((strcmp(tv, ")") == 0)) {
+                    p_d = (p_d - 1LL);
+                    if ((p_d == 0LL)) {
+                        return false;
+                    }
+                } else if ((strcmp(tv, "[") == 0)) {
+                    b_d = (b_d + 1LL);
+                } else if ((strcmp(tv, "]") == 0)) {
+                    b_d = (b_d - 1LL);
+                } else if ((strcmp(tv, "{") == 0)) {
+                    c_d = (c_d + 1LL);
+                } else if ((strcmp(tv, "}") == 0)) {
+                    c_d = (c_d - 1LL);
+                } else if (((((strcmp(tv, ",") == 0) && (p_d == 1LL)) && (b_d == 0LL)) && (c_d == 0LL))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t cur_pos, int64_t end_pos) {
     (void)tokens;
     (void)cur_pos;
@@ -4315,7 +5564,7 @@ static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t 
         return (UnaryPrefixStep){ .matched = true, .kind = _meme_str_concat("is_", _meme_list_Token_get(tokens, (cur_pos + 1LL)).value), .val = "", .next_pos = (cur_pos + 2LL) };
     }
     if ((((strcmp(u_tok.value, "length") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))) {
-        if ((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "string") == 0))) {
+        if ((((cur_pos + 3LL) < end_pos) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "string") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "set") == 0)))) {
             return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "length", .next_pos = (cur_pos + 3LL) };
         }
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "length", .next_pos = (cur_pos + 2LL) };
@@ -4332,16 +5581,16 @@ static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t 
     if ((((strcmp(u_tok.value, "file") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "exists") == 0))) {
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "file_exists", .next_pos = (cur_pos + 2LL) };
     }
-    if ((strcmp(u_tok.value, "trim") == 0)) {
+    if (((strcmp(u_tok.value, "trim") == 0) && ((((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)) || (!has_multi_or_empty_call_args(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos))))) {
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "trim", .next_pos = (cur_pos + 1LL) };
     }
-    if (((((strcmp(u_tok.value, "upper") == 0) || (strcmp(u_tok.value, "uppercase") == 0)) && ((cur_pos + 1LL) < end_pos)) && is_unary_case_operand_next(_meme_list_Token_get(tokens, (cur_pos + 1LL))))) {
+    if ((((((strcmp(u_tok.value, "upper") == 0) || (strcmp(u_tok.value, "uppercase") == 0)) && ((cur_pos + 1LL) < end_pos)) && is_unary_case_operand_next(_meme_list_Token_get(tokens, (cur_pos + 1LL)))) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0) || (!has_multi_or_empty_call_args(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos))))) {
         if ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0)) {
             return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "upper", .next_pos = (cur_pos + 2LL) };
         }
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "upper", .next_pos = (cur_pos + 1LL) };
     }
-    if (((((strcmp(u_tok.value, "lower") == 0) || (strcmp(u_tok.value, "lowercase") == 0)) && ((cur_pos + 1LL) < end_pos)) && is_unary_case_operand_next(_meme_list_Token_get(tokens, (cur_pos + 1LL))))) {
+    if ((((((strcmp(u_tok.value, "lower") == 0) || (strcmp(u_tok.value, "lowercase") == 0)) && ((cur_pos + 1LL) < end_pos)) && is_unary_case_operand_next(_meme_list_Token_get(tokens, (cur_pos + 1LL)))) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0) || (!has_multi_or_empty_call_args(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos))))) {
         if ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0)) {
             return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "lower", .next_pos = (cur_pos + 2LL) };
         }
@@ -4359,12 +5608,13 @@ static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t 
     return (UnaryPrefixStep){ .matched = false, .kind = "", .val = "", .next_pos = cur_pos };
 }
 
-static int64_t scan_expr_tail_end(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, bool stop_arith) {
+static int64_t scan_stop_tok_end(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, bool stop_or_else, bool stop_arith) {
     (void)tokens;
     (void)start_pos;
     (void)end_pos;
     (void)paren_map;
     (void)base_pos;
+    (void)stop_or_else;
     (void)stop_arith;
     int64_t scan_k = start_pos;
     (void)scan_k;
@@ -4374,24 +5624,13 @@ static int64_t scan_expr_tail_end(meme_list_Token tokens, int64_t start_pos, int
         if ((((k_off >= 0LL) && (k_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, k_off) != (-1LL)))) {
             scan_k = (_meme_list_Int_get(paren_map, k_off) + 1LL);
         } else {
-            if ((strcmp(_meme_list_Token_get(tokens, scan_k).kind, "string") != 0)) {
+            if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_k, end_pos, stop_or_else)) {
+                return scan_k;
+            }
+            if (((stop_arith && (scan_k > start_pos)) && (strcmp(_meme_list_Token_get(tokens, scan_k).kind, "string") != 0))) {
                 const char* kv = _meme_list_Token_get(tokens, scan_k).value;
                 (void)kv;
-                if ((((((((((((strcmp(kv, "==") == 0) || (strcmp(kv, "!=") == 0)) || (strcmp(kv, "<") == 0)) || (strcmp(kv, ">") == 0)) || (strcmp(kv, "<=") == 0)) || (strcmp(kv, ">=") == 0)) || (strcmp(kv, "contains") == 0)) || (strcmp(kv, "is") == 0)) || (strcmp(kv, "and") == 0)) || (strcmp(kv, "starts_with") == 0)) || (strcmp(kv, "ends_with") == 0))) {
-                    return scan_k;
-                }
-                if ((strcmp(kv, "or") == 0)) {
-                    if ((((scan_k + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (scan_k + 1LL)).value, "else") != 0))) {
-                        return scan_k;
-                    }
-                }
-                if ((((strcmp(kv, "starts") == 0) && ((scan_k + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_k + 1LL)).value, "with") == 0))) {
-                    return scan_k;
-                }
-                if ((((strcmp(kv, "ends") == 0) && ((scan_k + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_k + 1LL)).value, "with") == 0))) {
-                    return scan_k;
-                }
-                if (((stop_arith && (scan_k > start_pos)) && (((((strcmp(kv, "+") == 0) || (strcmp(kv, "-") == 0)) || (strcmp(kv, "*") == 0)) || (strcmp(kv, "/") == 0)) || (strcmp(kv, "%") == 0)))) {
+                if ((((((strcmp(kv, "+") == 0) || (strcmp(kv, "-") == 0)) || (strcmp(kv, "*") == 0)) || (strcmp(kv, "/") == 0)) || (strcmp(kv, "%") == 0))) {
                     return scan_k;
                 }
             }
@@ -4399,6 +5638,16 @@ static int64_t scan_expr_tail_end(meme_list_Token tokens, int64_t start_pos, int
         }
     }
     return end_pos;
+}
+
+static int64_t scan_expr_tail_end(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, bool stop_arith) {
+    (void)tokens;
+    (void)start_pos;
+    (void)end_pos;
+    (void)paren_map;
+    (void)base_pos;
+    (void)stop_arith;
+    return scan_stop_tok_end(_meme_list_Token_copy(tokens), start_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, false, stop_arith);
 }
 
 static ParseExprResult parse_parse_int_expr(meme_list_Token tokens, int64_t cur_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos) {
@@ -4446,6 +5695,9 @@ static ParseExprResult parse_replace_expr(meme_list_Token tokens, int64_t cur_po
     (void)base_pos;
     Token tok = _meme_list_Token_get(tokens, cur_pos);
     (void)tok;
+    if (((((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") == 0)) && has_multi_or_empty_call_args(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos))) {
+        return (ParseExprResult){ .node = make_leaf("identifier", tok.value, tok.line), .next_pos = (cur_pos + 1LL), .has_error = false };
+    }
     int64_t sep1_pos = (-1LL);
     (void)sep1_pos;
     const char* sep1_val = "";
@@ -4458,6 +5710,12 @@ static ParseExprResult parse_replace_expr(meme_list_Token tokens, int64_t cur_po
         if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
             scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
         } else {
+            if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_i, end_pos, true)) {
+                break;
+            }
+            if (((strcmp(_meme_list_Token_get(tokens, scan_i).kind, "string") != 0) && (strcmp(_meme_list_Token_get(tokens, scan_i).value, "replace") == 0))) {
+                break;
+            }
             if (((strcmp(_meme_list_Token_get(tokens, scan_i).kind, "string") != 0) && ((strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "in") == 0)))) {
                 sep1_pos = scan_i;
                 sep1_val = _meme_list_Token_get(tokens, scan_i).value;
@@ -4482,6 +5740,9 @@ static ParseExprResult parse_replace_expr(meme_list_Token tokens, int64_t cur_po
             if ((((scan_joff >= 0LL) && (scan_joff < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_joff) != (-1LL)))) {
                 scan_j = (_meme_list_Int_get(paren_map, scan_joff) + 1LL);
             } else {
+                if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_j, end_pos, true)) {
+                    break;
+                }
                 if (((strcmp(_meme_list_Token_get(tokens, scan_j).kind, "string") != 0) && (strcmp(_meme_list_Token_get(tokens, scan_j).value, want_sep2) == 0))) {
                     sep2_pos = scan_j;
                     break;
@@ -4513,6 +5774,185 @@ static ParseExprResult parse_replace_expr(meme_list_Token tokens, int64_t cur_po
         return (ParseExprResult){ .node = make_block("builtin", "replace", tok.line, _meme_list_Node_copy(ch_list)), .next_pos = tail_end, .has_error = false };
     }
     return (ParseExprResult){ .node = make_leaf("identifier", tok.value, tok.line), .next_pos = (cur_pos + 1LL), .has_error = false };
+}
+
+static ParseExprResult parse_fs_env_prefix_expr(meme_list_Token tokens, int64_t cur_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, const char* op_name, int64_t kw_len) {
+    (void)tokens;
+    (void)cur_pos;
+    (void)end_pos;
+    (void)paren_map;
+    (void)base_pos;
+    (void)op_name;
+    (void)kw_len;
+    Token tok = _meme_list_Token_get(tokens, cur_pos);
+    (void)tok;
+    int64_t arg_start = (cur_pos + kw_len);
+    (void)arg_start;
+    int64_t arg_end = scan_stop_tok_end(_meme_list_Token_copy(tokens), arg_start, end_pos, _meme_list_Int_copy(paren_map), base_pos, true, false);
+    (void)arg_end;
+    if ((arg_start >= arg_end)) {
+        return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, arg_end), tok.line), .next_pos = arg_end, .has_error = true };
+    }
+    ParseExprResult arg_res = parse_expr(_meme_list_Token_copy(tokens), arg_start, arg_end);
+    (void)arg_res;
+    return (ParseExprResult){ .node = make_wrapper("builtin", op_name, tok.line, arg_res.node), .next_pos = arg_end, .has_error = arg_res.has_error };
+}
+
+static ParseExprResult parse_read_line_opt_expr(meme_list_Token tokens, int64_t cur_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos) {
+    (void)tokens;
+    (void)cur_pos;
+    (void)end_pos;
+    (void)paren_map;
+    (void)base_pos;
+    Token tok = _meme_list_Token_get(tokens, cur_pos);
+    (void)tok;
+    Node rl_node = make_leaf("builtin", "read_line_opt", tok.line);
+    (void)rl_node;
+    int64_t d_start = (cur_pos + 4LL);
+    (void)d_start;
+    int64_t d_end = scan_expr_tail_end(_meme_list_Token_copy(tokens), d_start, end_pos, _meme_list_Int_copy(paren_map), base_pos, false);
+    (void)d_end;
+    if ((d_start >= d_end)) {
+        return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, d_end), tok.line), .next_pos = d_end, .has_error = true };
+    }
+    ParseExprResult d_res = parse_expr(_meme_list_Token_copy(tokens), d_start, d_end);
+    (void)d_res;
+    meme_list_Node ch_list = _meme_list_Node_new();
+    (void)ch_list;
+    _meme_list_Node_append(&ch_list, rl_node);
+    _meme_list_Node_append(&ch_list, d_res.node);
+    Node or_node = make_block("binary_op", "or else", _meme_list_Token_get(tokens, (cur_pos + 2LL)).line, _meme_list_Node_copy(ch_list));
+    (void)or_node;
+    return (ParseExprResult){ .node = Node_copy(or_node), .next_pos = d_end, .has_error = d_res.has_error };
+}
+
+static ParseExprResult parse_map_entries(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, int64_t line_num) {
+    (void)tokens;
+    (void)start_pos;
+    (void)end_pos;
+    (void)line_num;
+    meme_list_Node entries = _meme_list_Node_new();
+    (void)entries;
+    if ((start_pos >= end_pos)) {
+        return (ParseExprResult){ .node = make_block("map", "", line_num, _meme_list_Node_copy(entries)), .next_pos = end_pos, .has_error = false };
+    }
+    int64_t p_depth = 0LL;
+    (void)p_depth;
+    int64_t b_depth = 0LL;
+    (void)b_depth;
+    int64_t c_depth = 0LL;
+    (void)c_depth;
+    int64_t a_depth = 0LL;
+    (void)a_depth;
+    int64_t cur_start = start_pos;
+    (void)cur_start;
+    meme_list_Int spans_start = _meme_list_Int_new();
+    (void)spans_start;
+    meme_list_Int spans_end = _meme_list_Int_new();
+    (void)spans_end;
+    {
+        int64_t _start = start_pos;
+        int64_t _end = (end_pos - 1LL);
+        for (int64_t i = _start; i <= _end; ++i) {
+            (void)i;
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* val = _meme_list_Token_get(tokens, i).value;
+                (void)val;
+                if ((strcmp(val, "(") == 0)) {
+                    p_depth = (p_depth + 1LL);
+                } else if ((strcmp(val, ")") == 0)) {
+                    p_depth = (p_depth - 1LL);
+                } else if ((strcmp(val, "[") == 0)) {
+                    b_depth = (b_depth + 1LL);
+                } else if ((strcmp(val, "]") == 0)) {
+                    b_depth = (b_depth - 1LL);
+                } else if ((strcmp(val, "{") == 0)) {
+                    c_depth = (c_depth + 1LL);
+                } else if ((strcmp(val, "}") == 0)) {
+                    c_depth = (c_depth - 1LL);
+                } else if (((strcmp(val, "<") == 0) && ((a_depth > 0LL) || ((i > start_pos) && ((((strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "List") == 0) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Set") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Map") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Optional") == 0)))))) {
+                    a_depth = (a_depth + 1LL);
+                } else if (((strcmp(val, ">") == 0) && (a_depth > 0LL))) {
+                    a_depth = (a_depth - 1LL);
+                } else if ((((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL)) && (c_depth == 0LL)) && (a_depth == 0LL))) {
+                    if ((i > cur_start)) {
+                        _meme_list_Int_append(&spans_start, cur_start);
+                        _meme_list_Int_append(&spans_end, i);
+                    }
+                    cur_start = (i + 1LL);
+                }
+            }
+        }
+    }
+    if ((cur_start < end_pos)) {
+        _meme_list_Int_append(&spans_start, cur_start);
+        _meme_list_Int_append(&spans_end, end_pos);
+    }
+    {
+        int64_t _start = 0LL;
+        int64_t _end = (((int64_t)(spans_start).len) - 1LL);
+        for (int64_t si = _start; si <= _end; ++si) {
+            (void)si;
+            int64_t es = _meme_list_Int_get(spans_start, si);
+            (void)es;
+            int64_t ee = _meme_list_Int_get(spans_end, si);
+            (void)ee;
+            int64_t ep = 0LL;
+            (void)ep;
+            int64_t eb = 0LL;
+            (void)eb;
+            int64_t ec = 0LL;
+            (void)ec;
+            int64_t ea = 0LL;
+            (void)ea;
+            int64_t colon_pos = (-1LL);
+            (void)colon_pos;
+            {
+                int64_t _start = es;
+                int64_t _end = (ee - 1LL);
+                for (int64_t k = _start; k <= _end; ++k) {
+                    (void)k;
+                    if ((strcmp(_meme_list_Token_get(tokens, k).kind, "string") != 0)) {
+                        const char* kv = _meme_list_Token_get(tokens, k).value;
+                        (void)kv;
+                        if ((strcmp(kv, "(") == 0)) {
+                            ep = (ep + 1LL);
+                        } else if ((strcmp(kv, ")") == 0)) {
+                            ep = (ep - 1LL);
+                        } else if ((strcmp(kv, "[") == 0)) {
+                            eb = (eb + 1LL);
+                        } else if ((strcmp(kv, "]") == 0)) {
+                            eb = (eb - 1LL);
+                        } else if ((strcmp(kv, "{") == 0)) {
+                            ec = (ec + 1LL);
+                        } else if ((strcmp(kv, "}") == 0)) {
+                            ec = (ec - 1LL);
+                        } else if (((strcmp(kv, "<") == 0) && ((ea > 0LL) || ((k > es) && ((((strcmp(_meme_list_Token_get(tokens, (k - 1LL)).value, "List") == 0) || (strcmp(_meme_list_Token_get(tokens, (k - 1LL)).value, "Set") == 0)) || (strcmp(_meme_list_Token_get(tokens, (k - 1LL)).value, "Map") == 0)) || (strcmp(_meme_list_Token_get(tokens, (k - 1LL)).value, "Optional") == 0)))))) {
+                            ea = (ea + 1LL);
+                        } else if (((strcmp(kv, ">") == 0) && (ea > 0LL))) {
+                            ea = (ea - 1LL);
+                        } else if ((((((strcmp(kv, ":") == 0) && (ep == 0LL)) && (eb == 0LL)) && (ec == 0LL)) && (ea == 0LL))) {
+                            colon_pos = k;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ((((colon_pos == (-1LL)) || (colon_pos == es)) || ((colon_pos + 1LL) >= ee))) {
+                return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), start_pos, end_pos), line_num), .next_pos = end_pos, .has_error = true };
+            }
+            ParseExprResult k_res = parse_expr(_meme_list_Token_copy(tokens), es, colon_pos);
+            (void)k_res;
+            ParseExprResult v_res = parse_expr(_meme_list_Token_copy(tokens), (colon_pos + 1LL), ee);
+            (void)v_res;
+            meme_list_Node kv_list = _meme_list_Node_new();
+            (void)kv_list;
+            _meme_list_Node_append(&kv_list, k_res.node);
+            _meme_list_Node_append(&kv_list, v_res.node);
+            _meme_list_Node_append(&entries, make_block("map_entry", "", _meme_list_Token_get(tokens, es).line, _meme_list_Node_copy(kv_list)));
+        }
+    }
+    return (ParseExprResult){ .node = make_block("map", "", line_num, _meme_list_Node_copy(entries)), .next_pos = end_pos, .has_error = false };
 }
 
 static int64_t find_matching_paren(meme_list_Token tokens, int64_t open_pos, int64_t end_pos) {
@@ -4554,6 +5994,10 @@ static meme_list_Node parse_expr_list(meme_list_Token tokens, int64_t start_pos,
     (void)p_depth;
     int64_t b_depth = 0LL;
     (void)b_depth;
+    int64_t c_depth = 0LL;
+    (void)c_depth;
+    int64_t a_depth = 0LL;
+    (void)a_depth;
     int64_t cur_start = start_pos;
     (void)cur_start;
     {
@@ -4561,23 +6005,33 @@ static meme_list_Node parse_expr_list(meme_list_Token tokens, int64_t start_pos,
         int64_t _end = (end_pos - 1LL);
         for (int64_t i = _start; i <= _end; ++i) {
             (void)i;
-            const char* val = _meme_list_Token_get(tokens, i).value;
-            (void)val;
-            if ((strcmp(val, "(") == 0)) {
-                p_depth = (p_depth + 1LL);
-            } else if ((strcmp(val, ")") == 0)) {
-                p_depth = (p_depth - 1LL);
-            } else if ((strcmp(val, "[") == 0)) {
-                b_depth = (b_depth + 1LL);
-            } else if ((strcmp(val, "]") == 0)) {
-                b_depth = (b_depth - 1LL);
-            } else if ((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL))) {
-                if ((i > cur_start)) {
-                    ParseExprResult sub_res = parse_expr(_meme_list_Token_copy(tokens), cur_start, i);
-                    (void)sub_res;
-                    _meme_list_Node_append(&result, sub_res.node);
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* val = _meme_list_Token_get(tokens, i).value;
+                (void)val;
+                if ((strcmp(val, "(") == 0)) {
+                    p_depth = (p_depth + 1LL);
+                } else if ((strcmp(val, ")") == 0)) {
+                    p_depth = (p_depth - 1LL);
+                } else if ((strcmp(val, "[") == 0)) {
+                    b_depth = (b_depth + 1LL);
+                } else if ((strcmp(val, "]") == 0)) {
+                    b_depth = (b_depth - 1LL);
+                } else if ((strcmp(val, "{") == 0)) {
+                    c_depth = (c_depth + 1LL);
+                } else if ((strcmp(val, "}") == 0)) {
+                    c_depth = (c_depth - 1LL);
+                } else if (((strcmp(val, "<") == 0) && ((a_depth > 0LL) || ((i > start_pos) && ((((strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "List") == 0) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Set") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Map") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Optional") == 0)))))) {
+                    a_depth = (a_depth + 1LL);
+                } else if (((strcmp(val, ">") == 0) && (a_depth > 0LL))) {
+                    a_depth = (a_depth - 1LL);
+                } else if ((((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL)) && (c_depth == 0LL)) && (a_depth == 0LL))) {
+                    if ((i > cur_start)) {
+                        ParseExprResult sub_res = parse_expr(_meme_list_Token_copy(tokens), cur_start, i);
+                        (void)sub_res;
+                        _meme_list_Node_append(&result, sub_res.node);
+                    }
+                    cur_start = (i + 1LL);
                 }
-                cur_start = (i + 1LL);
             }
         }
     }
@@ -4622,6 +6076,10 @@ static meme_list_Node parse_record_inits(meme_list_Token tokens, int64_t start_p
     (void)p_depth;
     int64_t b_depth = 0LL;
     (void)b_depth;
+    int64_t c_depth = 0LL;
+    (void)c_depth;
+    int64_t a_depth = 0LL;
+    (void)a_depth;
     int64_t cur_start = start_pos;
     (void)cur_start;
     {
@@ -4629,23 +6087,33 @@ static meme_list_Node parse_record_inits(meme_list_Token tokens, int64_t start_p
         int64_t _end = (end_pos - 1LL);
         for (int64_t i = _start; i <= _end; ++i) {
             (void)i;
-            const char* val = _meme_list_Token_get(tokens, i).value;
-            (void)val;
-            if ((strcmp(val, "(") == 0)) {
-                p_depth = (p_depth + 1LL);
-            } else if ((strcmp(val, ")") == 0)) {
-                p_depth = (p_depth - 1LL);
-            } else if ((strcmp(val, "[") == 0)) {
-                b_depth = (b_depth + 1LL);
-            } else if ((strcmp(val, "]") == 0)) {
-                b_depth = (b_depth - 1LL);
-            } else if ((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL))) {
-                if ((i > cur_start)) {
-                    Node item_node = parse_single_record_init(_meme_list_Token_copy(tokens), cur_start, i);
-                    (void)item_node;
-                    _meme_list_Node_append(&result, item_node);
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* val = _meme_list_Token_get(tokens, i).value;
+                (void)val;
+                if ((strcmp(val, "(") == 0)) {
+                    p_depth = (p_depth + 1LL);
+                } else if ((strcmp(val, ")") == 0)) {
+                    p_depth = (p_depth - 1LL);
+                } else if ((strcmp(val, "[") == 0)) {
+                    b_depth = (b_depth + 1LL);
+                } else if ((strcmp(val, "]") == 0)) {
+                    b_depth = (b_depth - 1LL);
+                } else if ((strcmp(val, "{") == 0)) {
+                    c_depth = (c_depth + 1LL);
+                } else if ((strcmp(val, "}") == 0)) {
+                    c_depth = (c_depth - 1LL);
+                } else if (((strcmp(val, "<") == 0) && ((a_depth > 0LL) || ((i > start_pos) && ((((strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "List") == 0) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Set") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Map") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Optional") == 0)))))) {
+                    a_depth = (a_depth + 1LL);
+                } else if (((strcmp(val, ">") == 0) && (a_depth > 0LL))) {
+                    a_depth = (a_depth - 1LL);
+                } else if ((((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL)) && (c_depth == 0LL)) && (a_depth == 0LL))) {
+                    if ((i > cur_start)) {
+                        Node item_node = parse_single_record_init(_meme_list_Token_copy(tokens), cur_start, i);
+                        (void)item_node;
+                        _meme_list_Node_append(&result, item_node);
+                    }
+                    cur_start = (i + 1LL);
                 }
-                cur_start = (i + 1LL);
             }
         }
     }
@@ -4705,12 +6173,566 @@ static ParseExprResult parse_empty_collection(meme_list_Token tokens, int64_t po
     return (ParseExprResult){ .node = make_leaf("empty_collection", type_str, tok0.line), .next_pos = (pos + 2LL), .has_error = false };
 }
 
-static ParseExprResult parse_postfix_operand(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos) {
+static ParseExprResult parse_primary_or_prefix(meme_list_Token tokens, int64_t cur_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, bool allow_multi_kw) {
+    (void)tokens;
+    (void)cur_pos;
+    (void)end_pos;
+    (void)paren_map;
+    (void)base_pos;
+    (void)allow_multi_kw;
+    Token tok = _meme_list_Token_get(tokens, cur_pos);
+    (void)tok;
+    Node prim_node = make_leaf("empty", "", tok.line);
+    (void)prim_node;
+    int64_t next_pos = cur_pos;
+    (void)next_pos;
+    bool handled = false;
+    (void)handled;
+    if ((strcmp(tok.kind, "int") == 0)) {
+        prim_node = make_leaf("int", tok.value, tok.line);
+        next_pos = (cur_pos + 1LL);
+        handled = true;
+    } else if ((strcmp(tok.kind, "float") == 0)) {
+        prim_node = make_leaf("float", tok.value, tok.line);
+        next_pos = (cur_pos + 1LL);
+        handled = true;
+    } else if ((strcmp(tok.kind, "string") == 0)) {
+        prim_node = make_leaf("string", tok.value, tok.line);
+        next_pos = (cur_pos + 1LL);
+        handled = true;
+    } else if ((strcmp(tok.value, "nothing") == 0)) {
+        prim_node = make_leaf("nothing", "nothing", tok.line);
+        next_pos = (cur_pos + 1LL);
+        handled = true;
+    } else if ((strcmp(tok.value, "(") == 0)) {
+        int64_t offset = (cur_pos - base_pos);
+        (void)offset;
+        if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
+            int64_t r_paren = _meme_list_Int_get(paren_map, offset);
+            (void)r_paren;
+            ParseExprResult inner_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_paren);
+            (void)inner_res;
+            prim_node = inner_res.node;
+            next_pos = (r_paren + 1LL);
+        } else {
+            next_pos = (cur_pos + 1LL);
+        }
+        handled = true;
+    } else if ((strcmp(tok.value, "[") == 0)) {
+        int64_t offset = (cur_pos - base_pos);
+        (void)offset;
+        if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
+            int64_t r_bracket = _meme_list_Int_get(paren_map, offset);
+            (void)r_bracket;
+            meme_list_Node elements = parse_expr_list(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_bracket);
+            (void)elements;
+            prim_node = make_block("list", "", tok.line, _meme_list_Node_copy(elements));
+            next_pos = (r_bracket + 1LL);
+        } else {
+            next_pos = (cur_pos + 1LL);
+        }
+        handled = true;
+    } else if ((strcmp(tok.value, "{") == 0)) {
+        int64_t offset = (cur_pos - base_pos);
+        (void)offset;
+        if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
+            int64_t r_brace = _meme_list_Int_get(paren_map, offset);
+            (void)r_brace;
+            ParseExprResult map_res = parse_map_entries(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_brace, tok.line);
+            (void)map_res;
+            prim_node = map_res.node;
+            next_pos = (r_brace + 1LL);
+        } else {
+            prim_node = make_opaque("{", tok.line);
+            next_pos = (cur_pos + 1LL);
+        }
+        handled = true;
+    } else if (((strcmp(tok.value, "empty") == 0) && (((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)))) {
+        ParseExprResult emp_res = parse_empty_collection(_meme_list_Token_copy(tokens), cur_pos, end_pos);
+        (void)emp_res;
+        prim_node = emp_res.node;
+        next_pos = emp_res.next_pos;
+        handled = true;
+    } else if (((((strcmp(tok.value, "current") == 0) && ((cur_pos + 2LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "epoch") == 0)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "seconds") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "second") == 0)))) {
+        prim_node = make_leaf("builtin", "current_epoch", tok.line);
+        next_pos = (cur_pos + 3LL);
+        handled = true;
+    } else if (((((strcmp(tok.value, "current") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "directory") == 0))) {
+        prim_node = make_leaf("builtin", "current_dir", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
+    } else if ((((strcmp(tok.value, "argument") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "count") == 0))) {
+        prim_node = make_leaf("builtin", "argument_count", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
+    } else if (((strcmp(tok.value, "integer") == 0) && (((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "value") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "of") == 0)) || (((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))))) {
+        ParseExprResult pi_res = parse_parse_int_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
+        (void)pi_res;
+        prim_node = pi_res.node;
+        next_pos = pi_res.next_pos;
+        handled = true;
+    } else if (((((((((strcmp(tok.value, "read") == 0) && ((cur_pos + 3LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "line") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "or") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 3LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 3LL)).value, "else") == 0))) {
+        ParseExprResult rl_res = parse_read_line_opt_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
+        (void)rl_res;
+        prim_node = rl_res.node;
+        next_pos = rl_res.next_pos;
+        handled = true;
+    } else if ((((((strcmp(tok.value, "read") == 0) && ((cur_pos + 3LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "lines") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "from") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 3LL)).value, "file") == 0))) {
+        ParseExprResult fs_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "read_file_lines", 4LL);
+        (void)fs_res;
+        prim_node = fs_res.node;
+        next_pos = fs_res.next_pos;
+        handled = true;
+    } else if (((((strcmp(tok.value, "list") == 0) && ((cur_pos + 2LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "files") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "in") == 0))) {
+        ParseExprResult fs_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "list_files", 3LL);
+        (void)fs_res;
+        prim_node = fs_res.node;
+        next_pos = fs_res.next_pos;
+        handled = true;
+    } else if ((((strcmp(tok.value, "environment") == 0) && ((cur_pos + 1LL) < end_pos)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "variable") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "var") == 0)))) {
+        ParseExprResult env_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "env_var", 2LL);
+        (void)env_res;
+        prim_node = env_res.node;
+        next_pos = env_res.next_pos;
+        handled = true;
+    } else if (((((strcmp(tok.value, "run") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "command") == 0))) {
+        ParseExprResult run_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "run_command", 2LL);
+        (void)run_res;
+        prim_node = run_res.node;
+        next_pos = run_res.next_pos;
+        handled = true;
+    } else if (((((strcmp(tok.value, "run") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "interactive") == 0))) {
+        ParseExprResult run_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "run_interactive", 2LL);
+        (void)run_res;
+        prim_node = run_res.node;
+        next_pos = run_res.next_pos;
+        handled = true;
+    } else if (((((((strcmp(tok.value, "try") == 0) && ((cur_pos + 2LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "change") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "directory") == 0))) {
+        ParseExprResult tcd_res = parse_fs_env_prefix_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, "try_change_dir", 3LL);
+        (void)tcd_res;
+        prim_node = tcd_res.node;
+        next_pos = tcd_res.next_pos;
+        handled = true;
+    } else if ((strcmp(tok.value, "replace") == 0)) {
+        ParseExprResult rep_res = parse_replace_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
+        (void)rep_res;
+        prim_node = rep_res.node;
+        next_pos = rep_res.next_pos;
+        handled = true;
+    }
+    if (((!handled) && allow_multi_kw)) {
+        if ((((strcmp(tok.value, "char") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "at") == 0))) {
+            int64_t of_pos = (-1LL);
+            (void)of_pos;
+            int64_t scan_i = (cur_pos + 2LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if ((strcmp(_meme_list_Token_get(tokens, scan_i).value, "of") == 0)) {
+                        of_pos = scan_i;
+                        break;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((of_pos != (-1LL))) {
+                ParseExprResult i_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 2LL), of_pos);
+                (void)i_res;
+                ParseExprResult s_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (of_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos);
+                (void)s_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, i_res.node);
+                _meme_list_Node_append(&ch_list, s_res.node);
+                prim_node = make_block("builtin", "char_at", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = s_res.next_pos;
+                handled = true;
+            }
+        } else if (((strcmp(tok.value, "slice") == 0) && (((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)))) {
+            int64_t from_pos = (-1LL);
+            (void)from_pos;
+            int64_t to_pos = (-1LL);
+            (void)to_pos;
+            int64_t scan_i = (cur_pos + 1LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_i, end_pos, true)) {
+                        break;
+                    }
+                    if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "from") == 0) && (from_pos == (-1LL)))) {
+                        from_pos = scan_i;
+                    } else if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "to") == 0) && (to_pos == (-1LL)))) {
+                        to_pos = scan_i;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((((from_pos != (-1LL)) && (to_pos != (-1LL))) && (from_pos < to_pos))) {
+                ParseExprResult s_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), from_pos);
+                (void)s_res;
+                ParseExprResult a_res = parse_expr(_meme_list_Token_copy(tokens), (from_pos + 1LL), to_pos);
+                (void)a_res;
+                int64_t b_end = scan_stop_tok_end(_meme_list_Token_copy(tokens), (to_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos, true, false);
+                (void)b_end;
+                ParseExprResult b_res = parse_expr(_meme_list_Token_copy(tokens), (to_pos + 1LL), b_end);
+                (void)b_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, s_res.node);
+                _meme_list_Node_append(&ch_list, a_res.node);
+                _meme_list_Node_append(&ch_list, b_res.node);
+                prim_node = make_block("builtin", "slice", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = b_end;
+                handled = true;
+            }
+        } else if ((((strcmp(tok.value, "index") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))) {
+            int64_t in_pos = (-1LL);
+            (void)in_pos;
+            int64_t scan_i = (cur_pos + 2LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if ((strcmp(_meme_list_Token_get(tokens, scan_i).value, "in") == 0)) {
+                        in_pos = scan_i;
+                        break;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((in_pos != (-1LL))) {
+                ParseExprResult x_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 2LL), in_pos);
+                (void)x_res;
+                ParseExprResult s_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (in_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos);
+                (void)s_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, x_res.node);
+                _meme_list_Node_append(&ch_list, s_res.node);
+                prim_node = make_block("builtin", "index_of", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = s_res.next_pos;
+                handled = true;
+            }
+        } else if (((strcmp(tok.value, "read") == 0) && (((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)))) {
+            if ((((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "json") == 0))) {
+                if ((((cur_pos + 3LL) < end_pos) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "record") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "records") == 0)))) {
+                    const char* rec_name = _meme_list_Token_get(tokens, (cur_pos + 3LL)).value;
+                    (void)rec_name;
+                    int64_t file_pos = (-1LL);
+                    (void)file_pos;
+                    int64_t or_pos = (-1LL);
+                    (void)or_pos;
+                    int64_t scan_f = (cur_pos + 4LL);
+                    (void)scan_f;
+                    while ((scan_f < end_pos)) {
+                        int64_t s_off = (scan_f - base_pos);
+                        (void)s_off;
+                        if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
+                            scan_f = (_meme_list_Int_get(paren_map, s_off) + 1LL);
+                        } else {
+                            if (((strcmp(_meme_list_Token_get(tokens, scan_f).value, "file") == 0) && (file_pos == (-1LL)))) {
+                                file_pos = scan_f;
+                            } else if (((((strcmp(_meme_list_Token_get(tokens, scan_f).value, "or") == 0) && ((scan_f + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_f + 1LL)).value, "else") == 0)) && (or_pos == (-1LL)))) {
+                                or_pos = scan_f;
+                            }
+                            scan_f = (scan_f + 1LL);
+                        }
+                    }
+                    if ((((file_pos != (-1LL)) && (or_pos != (-1LL))) && (file_pos < or_pos))) {
+                        ParseExprResult p_res = parse_expr(_meme_list_Token_copy(tokens), (file_pos + 1LL), or_pos);
+                        (void)p_res;
+                        ParseExprResult d_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (or_pos + 2LL), end_pos, _meme_list_Int_copy(paren_map), base_pos);
+                        (void)d_res;
+                        meme_list_Node ch_list = _meme_list_Node_new();
+                        (void)ch_list;
+                        _meme_list_Node_append(&ch_list, p_res.node);
+                        _meme_list_Node_append(&ch_list, d_res.node);
+                        const char* b_kind = "read_json_record";
+                        (void)b_kind;
+                        if ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "records") == 0)) {
+                            b_kind = "read_json_records";
+                        }
+                        prim_node = make_block("builtin", _meme_str_concat(_meme_str_concat(b_kind, ": "), rec_name), tok.line, _meme_list_Node_copy(ch_list));
+                        next_pos = d_res.next_pos;
+                        handled = true;
+                    }
+                } else if ((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "file") == 0))) {
+                    int64_t as_pos = (-1LL);
+                    (void)as_pos;
+                    int64_t scan_a = (cur_pos + 3LL);
+                    (void)scan_a;
+                    while ((scan_a < end_pos)) {
+                        int64_t s_off = (scan_a - base_pos);
+                        (void)s_off;
+                        if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
+                            scan_a = (_meme_list_Int_get(paren_map, s_off) + 1LL);
+                        } else {
+                            if ((strcmp(_meme_list_Token_get(tokens, scan_a).value, "as") == 0)) {
+                                as_pos = scan_a;
+                                break;
+                            }
+                            scan_a = (scan_a + 1LL);
+                        }
+                    }
+                    if ((as_pos != (-1LL))) {
+                        ParseExprResult p_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 3LL), as_pos);
+                        (void)p_res;
+                        int64_t type_end = (-1LL);
+                        (void)type_end;
+                        if ((((as_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (as_pos + 2LL)).value, "<") == 0))) {
+                            int64_t adepth = 0LL;
+                            (void)adepth;
+                            {
+                                int64_t _start = (as_pos + 2LL);
+                                int64_t _end = (end_pos - 1LL);
+                                for (int64_t ai = _start; ai <= _end; ++ai) {
+                                    (void)ai;
+                                    if ((strcmp(_meme_list_Token_get(tokens, ai).value, "<") == 0)) {
+                                        adepth = (adepth + 1LL);
+                                    } else if ((strcmp(_meme_list_Token_get(tokens, ai).value, ">") == 0)) {
+                                        adepth = (adepth - 1LL);
+                                        if ((adepth == 0LL)) {
+                                            type_end = (ai + 1LL);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (((as_pos + 1LL) < end_pos)) {
+                            type_end = (as_pos + 2LL);
+                        }
+                        if ((type_end == (-1LL))) {
+                            type_end = end_pos;
+                            if (((as_pos + 1LL) <= (end_pos - 2LL))) {
+                                {
+                                    int64_t _start = (as_pos + 1LL);
+                                    int64_t _end = (end_pos - 2LL);
+                                    for (int64_t oi = _start; oi <= _end; ++oi) {
+                                        (void)oi;
+                                        if (((strcmp(_meme_list_Token_get(tokens, oi).value, "or") == 0) && (strcmp(_meme_list_Token_get(tokens, (oi + 1LL)).value, "else") == 0))) {
+                                            type_end = oi;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const char* t_str = type_tokens_to_string(_meme_list_Token_copy(tokens), (as_pos + 1LL), type_end);
+                        (void)t_str;
+                        meme_list_Node ch_list = _meme_list_Node_new();
+                        (void)ch_list;
+                        _meme_list_Node_append(&ch_list, p_res.node);
+                        if (((((type_end + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, type_end).value, "or") == 0)) && (strcmp(_meme_list_Token_get(tokens, (type_end + 1LL)).value, "else") == 0))) {
+                            ParseExprResult d_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (type_end + 2LL), end_pos, _meme_list_Int_copy(paren_map), base_pos);
+                            (void)d_res;
+                            _meme_list_Node_append(&ch_list, d_res.node);
+                            prim_node = make_block("builtin", _meme_str_concat("read_json_file: ", t_str), tok.line, _meme_list_Node_copy(ch_list));
+                            next_pos = d_res.next_pos;
+                        } else {
+                            prim_node = make_block("builtin", _meme_str_concat("read_json_file: ", t_str), tok.line, _meme_list_Node_copy(ch_list));
+                            next_pos = type_end;
+                        }
+                        handled = true;
+                    }
+                }
+            } else if (((cur_pos + 1LL) < end_pos)) {
+                const char* type_val = _meme_list_Token_get(tokens, (cur_pos + 1LL)).value;
+                (void)type_val;
+                prim_node = make_leaf("builtin", _meme_str_concat("read ", type_val), tok.line);
+                next_pos = (cur_pos + 2LL);
+                handled = true;
+            }
+        } else if (((strcmp(tok.value, "split") == 0) && (((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)))) {
+            int64_t by_pos = (-1LL);
+            (void)by_pos;
+            int64_t scan_i = (cur_pos + 1LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_i, end_pos, true)) {
+                        break;
+                    }
+                    if (((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "by") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0)) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "on") == 0)) && (by_pos == (-1LL)))) {
+                        by_pos = scan_i;
+                        break;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((by_pos != (-1LL))) {
+                ParseExprResult tgt_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), by_pos);
+                (void)tgt_res;
+                int64_t sep_end = scan_stop_tok_end(_meme_list_Token_copy(tokens), (by_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos, true, false);
+                (void)sep_end;
+                ParseExprResult sep_res = parse_expr(_meme_list_Token_copy(tokens), (by_pos + 1LL), sep_end);
+                (void)sep_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, tgt_res.node);
+                _meme_list_Node_append(&ch_list, sep_res.node);
+                prim_node = make_block("builtin", "split", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = sep_end;
+                handled = true;
+            }
+        } else if (((strcmp(tok.value, "join") == 0) && (((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)))) {
+            int64_t with_pos = (-1LL);
+            (void)with_pos;
+            int64_t scan_i = (cur_pos + 1LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_i, end_pos, true)) {
+                        break;
+                    }
+                    if ((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "by") == 0)) && (with_pos == (-1LL)))) {
+                        with_pos = scan_i;
+                        break;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((with_pos != (-1LL))) {
+                ParseExprResult items_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), with_pos);
+                (void)items_res;
+                int64_t sep_end = scan_stop_tok_end(_meme_list_Token_copy(tokens), (with_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos, true, false);
+                (void)sep_end;
+                ParseExprResult sep_res = parse_expr(_meme_list_Token_copy(tokens), (with_pos + 1LL), sep_end);
+                (void)sep_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, items_res.node);
+                _meme_list_Node_append(&ch_list, sep_res.node);
+                prim_node = make_block("builtin", "join", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = sep_end;
+                handled = true;
+            }
+        } else if (((strcmp(tok.value, "format") == 0) && ((((cur_pos + 1LL) >= end_pos) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") != 0)) || (!has_multi_or_empty_call_args(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos))))) {
+            int64_t with_pos = (-1LL);
+            (void)with_pos;
+            int64_t dec_pos = (-1LL);
+            (void)dec_pos;
+            int64_t scan_i = (cur_pos + 1LL);
+            (void)scan_i;
+            while ((scan_i < end_pos)) {
+                int64_t scan_off = (scan_i - base_pos);
+                (void)scan_off;
+                if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
+                    scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
+                } else {
+                    if (is_expr_stop_tok(_meme_list_Token_copy(tokens), scan_i, end_pos, true)) {
+                        break;
+                    }
+                    if ((((strcmp(_meme_list_Token_get(tokens, scan_i).kind, "string") != 0) && (strcmp(_meme_list_Token_get(tokens, scan_i).value, "format") == 0)) && (with_pos == (-1LL)))) {
+                        break;
+                    }
+                    if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0) && (with_pos == (-1LL)))) {
+                        with_pos = scan_i;
+                    } else if ((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "decimals") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "decimal") == 0)) && (dec_pos == (-1LL)))) {
+                        dec_pos = scan_i;
+                        break;
+                    }
+                    scan_i = (scan_i + 1LL);
+                }
+            }
+            if ((((with_pos != (-1LL)) && (dec_pos != (-1LL))) && (with_pos < dec_pos))) {
+                ParseExprResult tgt_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), with_pos);
+                (void)tgt_res;
+                ParseExprResult d_res = parse_expr(_meme_list_Token_copy(tokens), (with_pos + 1LL), dec_pos);
+                (void)d_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, tgt_res.node);
+                _meme_list_Node_append(&ch_list, d_res.node);
+                prim_node = make_block("builtin", "format_decimals", tok.line, _meme_list_Node_copy(ch_list));
+                next_pos = (dec_pos + 1LL);
+                handled = true;
+            }
+        }
+    }
+    if ((!handled)) {
+        if (((((((strcmp(tok.kind, "identifier") == 0) || (strcmp(tok.value, "true") == 0)) || (strcmp(tok.value, "false") == 0)) || (strcmp(tok.value, "value") == 0)) || (strcmp(tok.value, "the") == 0)) || (((strcmp(tok.kind, "keyword") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "(") == 0)))) {
+            prim_node = make_leaf("identifier", tok.value, tok.line);
+            next_pos = (cur_pos + 1LL);
+        } else if (allow_multi_kw) {
+            int64_t span_end = (cur_pos + 1LL);
+            (void)span_end;
+            int64_t p_depth = 0LL;
+            (void)p_depth;
+            int64_t b_depth = 0LL;
+            (void)b_depth;
+            {
+                int64_t _start = cur_pos;
+                int64_t _end = (end_pos - 1LL);
+                for (int64_t i = _start; i <= _end; ++i) {
+                    (void)i;
+                    const char* val = _meme_list_Token_get(tokens, i).value;
+                    (void)val;
+                    if ((strcmp(val, "(") == 0)) {
+                        p_depth = (p_depth + 1LL);
+                    } else if ((strcmp(val, ")") == 0)) {
+                        if ((p_depth > 0LL)) {
+                            p_depth = (p_depth - 1LL);
+                        } else {
+                            span_end = i;
+                            break;
+                        }
+                    } else if ((strcmp(val, "[") == 0)) {
+                        b_depth = (b_depth + 1LL);
+                    } else if ((strcmp(val, "]") == 0)) {
+                        if ((b_depth > 0LL)) {
+                            b_depth = (b_depth - 1LL);
+                        } else {
+                            span_end = i;
+                            break;
+                        }
+                    } else if ((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL))) {
+                        span_end = i;
+                        break;
+                    }
+                    span_end = (i + 1LL);
+                }
+            }
+            const char* raw_text = tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, span_end);
+            (void)raw_text;
+            prim_node = make_opaque(raw_text, tok.line);
+            next_pos = span_end;
+        } else {
+            const char* raw_text = tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, (cur_pos + 1LL));
+            (void)raw_text;
+            prim_node = make_opaque(raw_text, tok.line);
+            next_pos = (cur_pos + 1LL);
+        }
+    }
+    return (ParseExprResult){ .node = Node_copy(prim_node), .next_pos = next_pos, .has_error = false };
+}
+
+static ParseExprResult parse_operand_core(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos, bool allow_multi_kw) {
     (void)tokens;
     (void)start_pos;
     (void)end_pos;
     (void)paren_map;
     (void)base_pos;
+    (void)allow_multi_kw;
     if ((start_pos >= end_pos)) {
         meme_list_Node empty_list = _meme_list_Node_new();
         (void)empty_list;
@@ -4743,72 +6765,11 @@ static ParseExprResult parse_postfix_operand(meme_list_Token tokens, int64_t sta
         (void)empty_list;
         return (ParseExprResult){ .node = (Node){ .kind = "empty", .value = "", .line = 1LL, .child = (meme_opt_Node){0}, .children = _meme_list_Node_copy(empty_list) }, .next_pos = cur_pos, .has_error = true };
     }
-    Token tok = _meme_list_Token_get(tokens, cur_pos);
-    (void)tok;
-    Node prim_node = make_leaf("empty", "", tok.line);
+    ParseExprResult prim_res = parse_primary_or_prefix(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, allow_multi_kw);
+    (void)prim_res;
+    Node prim_node = prim_res.node;
     (void)prim_node;
-    if ((strcmp(tok.kind, "int") == 0)) {
-        prim_node = make_leaf("int", tok.value, tok.line);
-        cur_pos = (cur_pos + 1LL);
-    } else if ((strcmp(tok.kind, "float") == 0)) {
-        prim_node = make_leaf("float", tok.value, tok.line);
-        cur_pos = (cur_pos + 1LL);
-    } else if ((strcmp(tok.kind, "string") == 0)) {
-        prim_node = make_leaf("string", tok.value, tok.line);
-        cur_pos = (cur_pos + 1LL);
-    } else if ((strcmp(tok.value, "nothing") == 0)) {
-        prim_node = make_leaf("nothing", "nothing", tok.line);
-        cur_pos = (cur_pos + 1LL);
-    } else if ((strcmp(tok.value, "(") == 0)) {
-        int64_t offset = (cur_pos - base_pos);
-        (void)offset;
-        if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-            int64_t r_paren = _meme_list_Int_get(paren_map, offset);
-            (void)r_paren;
-            ParseExprResult inner_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_paren);
-            (void)inner_res;
-            prim_node = inner_res.node;
-            cur_pos = (r_paren + 1LL);
-        } else {
-            cur_pos = (cur_pos + 1LL);
-        }
-    } else if ((strcmp(tok.value, "[") == 0)) {
-        int64_t offset = (cur_pos - base_pos);
-        (void)offset;
-        if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-            int64_t r_bracket = _meme_list_Int_get(paren_map, offset);
-            (void)r_bracket;
-            meme_list_Node elements = parse_expr_list(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_bracket);
-            (void)elements;
-            prim_node = make_block("list", "", tok.line, _meme_list_Node_copy(elements));
-            cur_pos = (r_bracket + 1LL);
-        } else {
-            cur_pos = (cur_pos + 1LL);
-        }
-    } else if ((strcmp(tok.value, "empty") == 0)) {
-        ParseExprResult emp_res = parse_empty_collection(_meme_list_Token_copy(tokens), cur_pos, end_pos);
-        (void)emp_res;
-        prim_node = emp_res.node;
-        cur_pos = emp_res.next_pos;
-    } else if (((strcmp(tok.value, "integer") == 0) && (((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "value") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "of") == 0)) || (((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))))) {
-        ParseExprResult pi_res = parse_parse_int_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
-        (void)pi_res;
-        prim_node = pi_res.node;
-        cur_pos = pi_res.next_pos;
-    } else if (((strcmp(tok.value, "replace") == 0) && ((cur_pos + 1LL) < end_pos))) {
-        ParseExprResult rep_res = parse_replace_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
-        (void)rep_res;
-        prim_node = rep_res.node;
-        cur_pos = rep_res.next_pos;
-    } else if ((((((strcmp(tok.kind, "identifier") == 0) || (strcmp(tok.value, "true") == 0)) || (strcmp(tok.value, "false") == 0)) || (strcmp(tok.value, "value") == 0)) || (strcmp(tok.value, "the") == 0))) {
-        prim_node = make_leaf("identifier", tok.value, tok.line);
-        cur_pos = (cur_pos + 1LL);
-    } else {
-        const char* raw_text = tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, (cur_pos + 1LL));
-        (void)raw_text;
-        prim_node = make_opaque(raw_text, tok.line);
-        cur_pos = (cur_pos + 1LL);
-    }
+    cur_pos = prim_res.next_pos;
     while ((cur_pos < end_pos)) {
         Token ptok = _meme_list_Token_get(tokens, cur_pos);
         (void)ptok;
@@ -4823,8 +6784,16 @@ static ParseExprResult parse_postfix_operand(meme_list_Token tokens, int64_t sta
                 meme_list_Node ch_list = _meme_list_Node_new();
                 (void)ch_list;
                 _meme_list_Node_append(&ch_list, idx_res.node);
-                prim_node = make_node("index", "", ptok.line, _meme_opt_Node_some(prim_node), _meme_list_Node_copy(ch_list));
                 cur_pos = (r_bracket + 1LL);
+                if (((((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, cur_pos).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, cur_pos).value, "default") == 0))) {
+                    ParseExprResult def_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (cur_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), base_pos);
+                    (void)def_res;
+                    _meme_list_Node_append(&ch_list, def_res.node);
+                    prim_node = make_node("map_get_default", "", ptok.line, _meme_opt_Node_some(prim_node), _meme_list_Node_copy(ch_list));
+                    cur_pos = def_res.next_pos;
+                } else {
+                    prim_node = make_node("index", "", ptok.line, _meme_opt_Node_some(prim_node), _meme_list_Node_copy(ch_list));
+                }
             } else {
                 break;
             }
@@ -4879,6 +6848,15 @@ static ParseExprResult parse_postfix_operand(meme_list_Token tokens, int64_t sta
     return (ParseExprResult){ .node = Node_copy(prim_node), .next_pos = cur_pos, .has_error = false };
 }
 
+static ParseExprResult parse_postfix_operand(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, meme_list_Int paren_map, int64_t base_pos) {
+    (void)tokens;
+    (void)start_pos;
+    (void)end_pos;
+    (void)paren_map;
+    (void)base_pos;
+    return parse_operand_core(_meme_list_Token_copy(tokens), start_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos, false);
+}
+
 static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t end_pos) {
     (void)tokens;
     (void)pos;
@@ -4904,6 +6882,8 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
     (void)p_stack;
     meme_list_Int b_stack = _meme_list_Int_new();
     (void)b_stack;
+    meme_list_Int c_stack = _meme_list_Int_new();
+    (void)c_stack;
     {
         int64_t _start = pos;
         int64_t _end = (end_pos - 1LL);
@@ -4929,6 +6909,15 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
                     _meme_list_Int_remove_last(&b_stack);
                     _meme_list_Int_set(&paren_map, open_off, i);
                 }
+            } else if ((strcmp(v, "{") == 0)) {
+                _meme_list_Int_append(&c_stack, (i - pos));
+            } else if ((strcmp(v, "}") == 0)) {
+                if ((((int64_t)(c_stack).len) > 0LL)) {
+                    int64_t open_off = _meme_list_Int_get(c_stack, (((int64_t)(c_stack).len) - 1LL));
+                    (void)open_off;
+                    _meme_list_Int_remove_last(&c_stack);
+                    _meme_list_Int_set(&paren_map, open_off, i);
+                }
             }
         }
     }
@@ -4952,569 +6941,14 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
     (void)expecting_operand;
     while ((cur_pos < end_pos)) {
         if (expecting_operand) {
-            meme_list_String unary_kinds = _meme_list_String_new();
-            (void)unary_kinds;
-            meme_list_String unary_vals = _meme_list_String_new();
-            (void)unary_vals;
-            meme_list_Int unary_lines = _meme_list_Int_new();
-            (void)unary_lines;
-            while ((cur_pos < end_pos)) {
-                Token u_tok = _meme_list_Token_get(tokens, cur_pos);
-                (void)u_tok;
-                UnaryPrefixStep u_step = try_consume_unary_prefix(_meme_list_Token_copy(tokens), cur_pos, end_pos);
-                (void)u_step;
-                if (u_step.matched) {
-                    _meme_list_String_append(&unary_kinds, u_step.kind);
-                    _meme_list_String_append(&unary_vals, u_step.val);
-                    _meme_list_Int_append(&unary_lines, u_tok.line);
-                    cur_pos = u_step.next_pos;
-                } else {
-                    break;
-                }
-            }
-            if ((cur_pos >= end_pos)) {
+            ParseExprResult op_res = parse_operand_core(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), pos, true);
+            (void)op_res;
+            if (((strcmp(op_res.node.kind, "empty") == 0) && op_res.has_error)) {
+                cur_pos = op_res.next_pos;
                 break;
             }
-            Token tok = _meme_list_Token_get(tokens, cur_pos);
-            (void)tok;
-            Node prim_node = make_leaf("empty", "", tok.line);
-            (void)prim_node;
-            if ((strcmp(tok.kind, "int") == 0)) {
-                prim_node = make_leaf("int", tok.value, tok.line);
-                cur_pos = (cur_pos + 1LL);
-            } else if ((strcmp(tok.kind, "float") == 0)) {
-                prim_node = make_leaf("float", tok.value, tok.line);
-                cur_pos = (cur_pos + 1LL);
-            } else if ((strcmp(tok.kind, "string") == 0)) {
-                prim_node = make_leaf("string", tok.value, tok.line);
-                cur_pos = (cur_pos + 1LL);
-            } else if ((strcmp(tok.value, "nothing") == 0)) {
-                prim_node = make_leaf("nothing", "nothing", tok.line);
-                cur_pos = (cur_pos + 1LL);
-            } else if ((strcmp(tok.value, "(") == 0)) {
-                int64_t offset = (cur_pos - pos);
-                (void)offset;
-                if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-                    int64_t r_paren = _meme_list_Int_get(paren_map, offset);
-                    (void)r_paren;
-                    ParseExprResult inner_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_paren);
-                    (void)inner_res;
-                    prim_node = inner_res.node;
-                    cur_pos = (r_paren + 1LL);
-                } else {
-                    cur_pos = (cur_pos + 1LL);
-                }
-            } else if ((strcmp(tok.value, "[") == 0)) {
-                int64_t offset = (cur_pos - pos);
-                (void)offset;
-                if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-                    int64_t r_bracket = _meme_list_Int_get(paren_map, offset);
-                    (void)r_bracket;
-                    meme_list_Node elements = parse_expr_list(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_bracket);
-                    (void)elements;
-                    prim_node = make_block("list", "", tok.line, _meme_list_Node_copy(elements));
-                    cur_pos = (r_bracket + 1LL);
-                } else {
-                    cur_pos = (cur_pos + 1LL);
-                }
-            } else if ((strcmp(tok.value, "empty") == 0)) {
-                ParseExprResult emp_res = parse_empty_collection(_meme_list_Token_copy(tokens), cur_pos, end_pos);
-                (void)emp_res;
-                prim_node = emp_res.node;
-                cur_pos = emp_res.next_pos;
-            } else if ((((strcmp(tok.value, "argument") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "count") == 0))) {
-                prim_node = make_leaf("builtin", "argument_count", tok.line);
-                cur_pos = (cur_pos + 2LL);
-            } else if ((((strcmp(tok.value, "char") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "at") == 0))) {
-                int64_t of_pos = (-1LL);
-                (void)of_pos;
-                int64_t scan_i = (cur_pos + 2LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if ((strcmp(_meme_list_Token_get(tokens, scan_i).value, "of") == 0)) {
-                            of_pos = scan_i;
-                            break;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((of_pos != (-1LL))) {
-                    ParseExprResult i_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 2LL), of_pos);
-                    (void)i_res;
-                    ParseExprResult s_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (of_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), pos);
-                    (void)s_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, i_res.node);
-                    _meme_list_Node_append(&ch_list, s_res.node);
-                    prim_node = make_block("builtin", "char_at", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = s_res.next_pos;
-                }
-            } else if ((strcmp(tok.value, "slice") == 0)) {
-                int64_t from_pos = (-1LL);
-                (void)from_pos;
-                int64_t to_pos = (-1LL);
-                (void)to_pos;
-                int64_t scan_i = (cur_pos + 1LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "from") == 0) && (from_pos == (-1LL)))) {
-                            from_pos = scan_i;
-                        } else if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "to") == 0) && (to_pos == (-1LL)))) {
-                            to_pos = scan_i;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((((from_pos != (-1LL)) && (to_pos != (-1LL))) && (from_pos < to_pos))) {
-                    ParseExprResult s_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), from_pos);
-                    (void)s_res;
-                    ParseExprResult a_res = parse_expr(_meme_list_Token_copy(tokens), (from_pos + 1LL), to_pos);
-                    (void)a_res;
-                    int64_t b_end = end_pos;
-                    (void)b_end;
-                    int64_t scan_b = (to_pos + 1LL);
-                    (void)scan_b;
-                    while ((scan_b < end_pos)) {
-                        int64_t b_off = (scan_b - pos);
-                        (void)b_off;
-                        if ((((b_off >= 0LL) && (b_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, b_off) != (-1LL)))) {
-                            scan_b = (_meme_list_Int_get(paren_map, b_off) + 1LL);
-                        } else {
-                            const char* bv = _meme_list_Token_get(tokens, scan_b).value;
-                            (void)bv;
-                            if (((((((((((strcmp(bv, "==") == 0) || (strcmp(bv, "!=") == 0)) || (strcmp(bv, "<") == 0)) || (strcmp(bv, ">") == 0)) || (strcmp(bv, "<=") == 0)) || (strcmp(bv, ">=") == 0)) || (strcmp(bv, "contains") == 0)) || (strcmp(bv, "is") == 0)) || (strcmp(bv, "and") == 0)) || (strcmp(bv, "or") == 0))) {
-                                b_end = scan_b;
-                                break;
-                            }
-                            if ((((strcmp(bv, "starts") == 0) && ((scan_b + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_b + 1LL)).value, "with") == 0))) {
-                                b_end = scan_b;
-                                break;
-                            }
-                            if ((((strcmp(bv, "ends") == 0) && ((scan_b + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_b + 1LL)).value, "with") == 0))) {
-                                b_end = scan_b;
-                                break;
-                            }
-                            scan_b = (scan_b + 1LL);
-                        }
-                    }
-                    ParseExprResult b_res = parse_expr(_meme_list_Token_copy(tokens), (to_pos + 1LL), b_end);
-                    (void)b_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, s_res.node);
-                    _meme_list_Node_append(&ch_list, a_res.node);
-                    _meme_list_Node_append(&ch_list, b_res.node);
-                    prim_node = make_block("builtin", "slice", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = b_end;
-                }
-            } else if ((((strcmp(tok.value, "index") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))) {
-                int64_t in_pos = (-1LL);
-                (void)in_pos;
-                int64_t scan_i = (cur_pos + 2LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if ((strcmp(_meme_list_Token_get(tokens, scan_i).value, "in") == 0)) {
-                            in_pos = scan_i;
-                            break;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((in_pos != (-1LL))) {
-                    ParseExprResult x_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 2LL), in_pos);
-                    (void)x_res;
-                    ParseExprResult s_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (in_pos + 1LL), end_pos, _meme_list_Int_copy(paren_map), pos);
-                    (void)s_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, x_res.node);
-                    _meme_list_Node_append(&ch_list, s_res.node);
-                    prim_node = make_block("builtin", "index_of", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = s_res.next_pos;
-                }
-            } else if ((strcmp(tok.value, "read") == 0)) {
-                if ((((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "json") == 0))) {
-                    if ((((cur_pos + 3LL) < end_pos) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "record") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "records") == 0)))) {
-                        const char* rec_name = _meme_list_Token_get(tokens, (cur_pos + 3LL)).value;
-                        (void)rec_name;
-                        int64_t file_pos = (-1LL);
-                        (void)file_pos;
-                        int64_t or_pos = (-1LL);
-                        (void)or_pos;
-                        int64_t scan_f = (cur_pos + 4LL);
-                        (void)scan_f;
-                        while ((scan_f < end_pos)) {
-                            int64_t s_off = (scan_f - pos);
-                            (void)s_off;
-                            if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
-                                scan_f = (_meme_list_Int_get(paren_map, s_off) + 1LL);
-                            } else {
-                                if (((strcmp(_meme_list_Token_get(tokens, scan_f).value, "file") == 0) && (file_pos == (-1LL)))) {
-                                    file_pos = scan_f;
-                                } else if (((strcmp(_meme_list_Token_get(tokens, scan_f).value, "or") == 0) && (or_pos == (-1LL)))) {
-                                    or_pos = scan_f;
-                                }
-                                scan_f = (scan_f + 1LL);
-                            }
-                        }
-                        if ((((file_pos != (-1LL)) && (or_pos != (-1LL))) && (file_pos < or_pos))) {
-                            ParseExprResult p_res = parse_expr(_meme_list_Token_copy(tokens), (file_pos + 1LL), or_pos);
-                            (void)p_res;
-                            ParseExprResult d_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (or_pos + 2LL), end_pos, _meme_list_Int_copy(paren_map), pos);
-                            (void)d_res;
-                            meme_list_Node ch_list = _meme_list_Node_new();
-                            (void)ch_list;
-                            _meme_list_Node_append(&ch_list, p_res.node);
-                            _meme_list_Node_append(&ch_list, d_res.node);
-                            const char* b_kind = "read_json_record";
-                            (void)b_kind;
-                            if ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "records") == 0)) {
-                                b_kind = "read_json_records";
-                            }
-                            prim_node = make_block("builtin", _meme_str_concat(_meme_str_concat(b_kind, ": "), rec_name), tok.line, _meme_list_Node_copy(ch_list));
-                            cur_pos = d_res.next_pos;
-                        }
-                    } else if ((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "file") == 0))) {
-                        int64_t as_pos = (-1LL);
-                        (void)as_pos;
-                        int64_t or_pos = (-1LL);
-                        (void)or_pos;
-                        int64_t scan_a = (cur_pos + 3LL);
-                        (void)scan_a;
-                        while ((scan_a < end_pos)) {
-                            int64_t s_off = (scan_a - pos);
-                            (void)s_off;
-                            if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
-                                scan_a = (_meme_list_Int_get(paren_map, s_off) + 1LL);
-                            } else {
-                                if (((strcmp(_meme_list_Token_get(tokens, scan_a).value, "as") == 0) && (as_pos == (-1LL)))) {
-                                    as_pos = scan_a;
-                                } else if (((strcmp(_meme_list_Token_get(tokens, scan_a).value, "or") == 0) && (or_pos == (-1LL)))) {
-                                    or_pos = scan_a;
-                                }
-                                scan_a = (scan_a + 1LL);
-                            }
-                        }
-                        if ((((as_pos != (-1LL)) && (or_pos != (-1LL))) && (as_pos < or_pos))) {
-                            ParseExprResult p_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 3LL), as_pos);
-                            (void)p_res;
-                            const char* t_str = type_tokens_to_string(_meme_list_Token_copy(tokens), (as_pos + 1LL), or_pos);
-                            (void)t_str;
-                            ParseExprResult d_res = parse_postfix_operand(_meme_list_Token_copy(tokens), (or_pos + 2LL), end_pos, _meme_list_Int_copy(paren_map), pos);
-                            (void)d_res;
-                            meme_list_Node ch_list = _meme_list_Node_new();
-                            (void)ch_list;
-                            _meme_list_Node_append(&ch_list, p_res.node);
-                            _meme_list_Node_append(&ch_list, d_res.node);
-                            prim_node = make_block("builtin", _meme_str_concat("read_json_file: ", t_str), tok.line, _meme_list_Node_copy(ch_list));
-                            cur_pos = d_res.next_pos;
-                        } else if ((as_pos != (-1LL))) {
-                            ParseExprResult p_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 3LL), as_pos);
-                            (void)p_res;
-                            const char* t_str = type_tokens_to_string(_meme_list_Token_copy(tokens), (as_pos + 1LL), end_pos);
-                            (void)t_str;
-                            meme_list_Node ch_list = _meme_list_Node_new();
-                            (void)ch_list;
-                            _meme_list_Node_append(&ch_list, p_res.node);
-                            prim_node = make_block("builtin", _meme_str_concat("read_json_file: ", t_str), tok.line, _meme_list_Node_copy(ch_list));
-                            cur_pos = end_pos;
-                        }
-                    }
-                } else if (((cur_pos + 1LL) < end_pos)) {
-                    const char* type_val = _meme_list_Token_get(tokens, (cur_pos + 1LL)).value;
-                    (void)type_val;
-                    prim_node = make_leaf("builtin", _meme_str_concat("read ", type_val), tok.line);
-                    cur_pos = (cur_pos + 2LL);
-                }
-            } else if ((strcmp(tok.value, "split") == 0)) {
-                int64_t by_pos = (-1LL);
-                (void)by_pos;
-                int64_t scan_i = (cur_pos + 1LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if (((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "by") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0)) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "on") == 0)) && (by_pos == (-1LL)))) {
-                            by_pos = scan_i;
-                            break;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((by_pos != (-1LL))) {
-                    ParseExprResult tgt_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), by_pos);
-                    (void)tgt_res;
-                    int64_t sep_end = end_pos;
-                    (void)sep_end;
-                    int64_t scan_s = (by_pos + 1LL);
-                    (void)scan_s;
-                    while ((scan_s < end_pos)) {
-                        int64_t s_off = (scan_s - pos);
-                        (void)s_off;
-                        if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
-                            scan_s = (_meme_list_Int_get(paren_map, s_off) + 1LL);
-                        } else {
-                            const char* sv = _meme_list_Token_get(tokens, scan_s).value;
-                            (void)sv;
-                            if (((((((((((strcmp(sv, "==") == 0) || (strcmp(sv, "!=") == 0)) || (strcmp(sv, "<") == 0)) || (strcmp(sv, ">") == 0)) || (strcmp(sv, "<=") == 0)) || (strcmp(sv, ">=") == 0)) || (strcmp(sv, "contains") == 0)) || (strcmp(sv, "is") == 0)) || (strcmp(sv, "and") == 0)) || (strcmp(sv, "or") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            if ((((strcmp(sv, "starts") == 0) && ((scan_s + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_s + 1LL)).value, "with") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            if ((((strcmp(sv, "ends") == 0) && ((scan_s + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_s + 1LL)).value, "with") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            scan_s = (scan_s + 1LL);
-                        }
-                    }
-                    ParseExprResult sep_res = parse_expr(_meme_list_Token_copy(tokens), (by_pos + 1LL), sep_end);
-                    (void)sep_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, tgt_res.node);
-                    _meme_list_Node_append(&ch_list, sep_res.node);
-                    prim_node = make_block("builtin", "split", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = sep_end;
-                }
-            } else if ((strcmp(tok.value, "join") == 0)) {
-                int64_t with_pos = (-1LL);
-                (void)with_pos;
-                int64_t scan_i = (cur_pos + 1LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if ((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "by") == 0)) && (with_pos == (-1LL)))) {
-                            with_pos = scan_i;
-                            break;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((with_pos != (-1LL))) {
-                    ParseExprResult items_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), with_pos);
-                    (void)items_res;
-                    int64_t sep_end = end_pos;
-                    (void)sep_end;
-                    int64_t scan_s = (with_pos + 1LL);
-                    (void)scan_s;
-                    while ((scan_s < end_pos)) {
-                        int64_t s_off = (scan_s - pos);
-                        (void)s_off;
-                        if ((((s_off >= 0LL) && (s_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, s_off) != (-1LL)))) {
-                            scan_s = (_meme_list_Int_get(paren_map, s_off) + 1LL);
-                        } else {
-                            const char* sv = _meme_list_Token_get(tokens, scan_s).value;
-                            (void)sv;
-                            if (((((((((((strcmp(sv, "==") == 0) || (strcmp(sv, "!=") == 0)) || (strcmp(sv, "<") == 0)) || (strcmp(sv, ">") == 0)) || (strcmp(sv, "<=") == 0)) || (strcmp(sv, ">=") == 0)) || (strcmp(sv, "contains") == 0)) || (strcmp(sv, "is") == 0)) || (strcmp(sv, "and") == 0)) || (strcmp(sv, "or") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            if ((((strcmp(sv, "starts") == 0) && ((scan_s + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_s + 1LL)).value, "with") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            if ((((strcmp(sv, "ends") == 0) && ((scan_s + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (scan_s + 1LL)).value, "with") == 0))) {
-                                sep_end = scan_s;
-                                break;
-                            }
-                            scan_s = (scan_s + 1LL);
-                        }
-                    }
-                    ParseExprResult sep_res = parse_expr(_meme_list_Token_copy(tokens), (with_pos + 1LL), sep_end);
-                    (void)sep_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, items_res.node);
-                    _meme_list_Node_append(&ch_list, sep_res.node);
-                    prim_node = make_block("builtin", "join", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = sep_end;
-                }
-            } else if ((strcmp(tok.value, "format") == 0)) {
-                int64_t with_pos = (-1LL);
-                (void)with_pos;
-                int64_t dec_pos = (-1LL);
-                (void)dec_pos;
-                int64_t scan_i = (cur_pos + 1LL);
-                (void)scan_i;
-                while ((scan_i < end_pos)) {
-                    int64_t scan_off = (scan_i - pos);
-                    (void)scan_off;
-                    if ((((scan_off >= 0LL) && (scan_off < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, scan_off) != (-1LL)))) {
-                        scan_i = (_meme_list_Int_get(paren_map, scan_off) + 1LL);
-                    } else {
-                        if (((strcmp(_meme_list_Token_get(tokens, scan_i).value, "with") == 0) && (with_pos == (-1LL)))) {
-                            with_pos = scan_i;
-                        } else if ((((strcmp(_meme_list_Token_get(tokens, scan_i).value, "decimals") == 0) || (strcmp(_meme_list_Token_get(tokens, scan_i).value, "decimal") == 0)) && (dec_pos == (-1LL)))) {
-                            dec_pos = scan_i;
-                            break;
-                        }
-                        scan_i = (scan_i + 1LL);
-                    }
-                }
-                if ((((with_pos != (-1LL)) && (dec_pos != (-1LL))) && (with_pos < dec_pos))) {
-                    ParseExprResult tgt_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), with_pos);
-                    (void)tgt_res;
-                    ParseExprResult d_res = parse_expr(_meme_list_Token_copy(tokens), (with_pos + 1LL), dec_pos);
-                    (void)d_res;
-                    meme_list_Node ch_list = _meme_list_Node_new();
-                    (void)ch_list;
-                    _meme_list_Node_append(&ch_list, tgt_res.node);
-                    _meme_list_Node_append(&ch_list, d_res.node);
-                    prim_node = make_block("builtin", "format_decimals", tok.line, _meme_list_Node_copy(ch_list));
-                    cur_pos = (dec_pos + 1LL);
-                }
-            } else if (((strcmp(tok.value, "integer") == 0) && (((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "value") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "of") == 0)) || (((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0))))) {
-                ParseExprResult pi_res = parse_parse_int_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), pos);
-                (void)pi_res;
-                prim_node = pi_res.node;
-                cur_pos = pi_res.next_pos;
-            } else if (((strcmp(tok.value, "replace") == 0) && ((cur_pos + 1LL) < end_pos))) {
-                ParseExprResult rep_res = parse_replace_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), pos);
-                (void)rep_res;
-                prim_node = rep_res.node;
-                cur_pos = rep_res.next_pos;
-            } else if ((((((strcmp(tok.kind, "identifier") == 0) || (strcmp(tok.value, "true") == 0)) || (strcmp(tok.value, "false") == 0)) || (strcmp(tok.value, "value") == 0)) || (strcmp(tok.value, "the") == 0))) {
-                prim_node = make_leaf("identifier", tok.value, tok.line);
-                cur_pos = (cur_pos + 1LL);
-            } else {
-                int64_t span_end = (cur_pos + 1LL);
-                (void)span_end;
-                int64_t p_depth = 0LL;
-                (void)p_depth;
-                int64_t b_depth = 0LL;
-                (void)b_depth;
-                {
-                    int64_t _start = cur_pos;
-                    int64_t _end = (end_pos - 1LL);
-                    for (int64_t i = _start; i <= _end; ++i) {
-                        (void)i;
-                        const char* val = _meme_list_Token_get(tokens, i).value;
-                        (void)val;
-                        if ((strcmp(val, "(") == 0)) {
-                            p_depth = (p_depth + 1LL);
-                        } else if ((strcmp(val, ")") == 0)) {
-                            if ((p_depth > 0LL)) {
-                                p_depth = (p_depth - 1LL);
-                            } else {
-                                span_end = i;
-                                break;
-                            }
-                        } else if ((strcmp(val, "[") == 0)) {
-                            b_depth = (b_depth + 1LL);
-                        } else if ((strcmp(val, "]") == 0)) {
-                            if ((b_depth > 0LL)) {
-                                b_depth = (b_depth - 1LL);
-                            } else {
-                                span_end = i;
-                                break;
-                            }
-                        } else if ((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL))) {
-                            span_end = i;
-                            break;
-                        }
-                        span_end = (i + 1LL);
-                    }
-                }
-                const char* raw_text = tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, span_end);
-                (void)raw_text;
-                prim_node = make_opaque(raw_text, tok.line);
-                cur_pos = span_end;
-            }
-            while ((cur_pos < end_pos)) {
-                Token ptok = _meme_list_Token_get(tokens, cur_pos);
-                (void)ptok;
-                if ((strcmp(ptok.value, "[") == 0)) {
-                    int64_t offset = (cur_pos - pos);
-                    (void)offset;
-                    if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-                        int64_t r_bracket = _meme_list_Int_get(paren_map, offset);
-                        (void)r_bracket;
-                        ParseExprResult idx_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_bracket);
-                        (void)idx_res;
-                        meme_list_Node ch_list = _meme_list_Node_new();
-                        (void)ch_list;
-                        _meme_list_Node_append(&ch_list, idx_res.node);
-                        prim_node = make_node("index", "", ptok.line, _meme_opt_Node_some(prim_node), _meme_list_Node_copy(ch_list));
-                        cur_pos = (r_bracket + 1LL);
-                    } else {
-                        break;
-                    }
-                } else if ((strcmp(ptok.value, ".") == 0)) {
-                    if (((cur_pos + 1LL) < end_pos)) {
-                        Token field_tok = _meme_list_Token_get(tokens, (cur_pos + 1LL));
-                        (void)field_tok;
-                        meme_list_Node empty_list = _meme_list_Node_new();
-                        (void)empty_list;
-                        prim_node = make_node("field_access", field_tok.value, ptok.line, _meme_opt_Node_some(prim_node), _meme_list_Node_copy(empty_list));
-                        cur_pos = (cur_pos + 2LL);
-                    } else {
-                        break;
-                    }
-                } else if (((strcmp(ptok.value, "(") == 0) && (strcmp(prim_node.kind, "identifier") == 0))) {
-                    int64_t offset = (cur_pos - pos);
-                    (void)offset;
-                    if ((((offset >= 0LL) && (offset < ((int64_t)(paren_map).len))) && (_meme_list_Int_get(paren_map, offset) != (-1LL)))) {
-                        int64_t r_paren = _meme_list_Int_get(paren_map, offset);
-                        (void)r_paren;
-                        if ((((cur_pos + 2LL) < r_paren) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "=") == 0))) {
-                            meme_list_Node inits = parse_record_inits(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_paren);
-                            (void)inits;
-                            prim_node = make_block("record_init", prim_node.value, ptok.line, _meme_list_Node_copy(inits));
-                        } else {
-                            meme_list_Node args = parse_expr_list(_meme_list_Token_copy(tokens), (cur_pos + 1LL), r_paren);
-                            (void)args;
-                            prim_node = make_block("call", prim_node.value, ptok.line, _meme_list_Node_copy(args));
-                        }
-                        cur_pos = (r_paren + 1LL);
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            while ((((int64_t)(unary_kinds).len) > 0LL)) {
-                int64_t u_idx = (((int64_t)(unary_kinds).len) - 1LL);
-                (void)u_idx;
-                const char* u_kind = _meme_list_String_get(unary_kinds, u_idx);
-                (void)u_kind;
-                const char* u_val = _meme_list_String_get(unary_vals, u_idx);
-                (void)u_val;
-                int64_t u_line = _meme_list_Int_get(unary_lines, u_idx);
-                (void)u_line;
-                _meme_list_String_remove_last(&unary_kinds);
-                _meme_list_String_remove_last(&unary_vals);
-                _meme_list_Int_remove_last(&unary_lines);
-                prim_node = make_wrapper(u_kind, u_val, u_line, Node_copy(prim_node));
-            }
-            _meme_list_Node_append(&node_stack, prim_node);
+            _meme_list_Node_append(&node_stack, op_res.node);
+            cur_pos = op_res.next_pos;
             expecting_operand = false;
         } else {
             Token tok = _meme_list_Token_get(tokens, cur_pos);
@@ -5630,6 +7064,14 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
                     op_str = tok.value;
                     op_prec = 3LL;
                     op_len = 1LL;
+                } else if (((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "has") == 0))) {
+                    op_str = "has key";
+                    op_prec = 3LL;
+                    if (((((cur_pos + 1LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "key") == 0))) {
+                        op_len = 2LL;
+                    } else {
+                        op_len = 1LL;
+                    }
                 } else if (((((strcmp(tok.value, "starts") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "with") == 0)) || (((strcmp(tok.value, "ends") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "with") == 0)))) {
                     if ((strcmp(tok.value, "starts") == 0)) {
                         op_str = "starts with";
@@ -5659,7 +7101,7 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
                     while ((((int64_t)(prec_stack).len) > 0LL)) {
                         int64_t top_idx = (((int64_t)(prec_stack).len) - 1LL);
                         (void)top_idx;
-                        if ((_meme_list_Int_get(prec_stack, top_idx) >= op_prec)) {
+                        if (((_meme_list_Int_get(prec_stack, top_idx) > op_prec) || ((_meme_list_Int_get(prec_stack, top_idx) == op_prec) && (strcmp(op_str, "or else") != 0)))) {
                             const char* top_op = _meme_list_String_get(op_stack, top_idx);
                             (void)top_op;
                             int64_t top_line = _meme_list_Int_get(line_stack, top_idx);
@@ -5772,6 +7214,63 @@ static meme_list_Line filter_comments(meme_list_Token tokens) {
     return result;
 }
 
+static int64_t find_top_level_kw(meme_list_Token tokens, int64_t start_pos, int64_t end_pos, const char* target_kw, bool track_slice_to) {
+    (void)tokens;
+    (void)start_pos;
+    (void)end_pos;
+    (void)target_kw;
+    (void)track_slice_to;
+    int64_t slice_skip = 0LL;
+    (void)slice_skip;
+    int64_t p_d = 0LL;
+    (void)p_d;
+    int64_t b_d = 0LL;
+    (void)b_d;
+    int64_t c_d = 0LL;
+    (void)c_d;
+    {
+        int64_t _start = start_pos;
+        int64_t _end = (end_pos - 1LL);
+        for (int64_t i = _start; i <= _end; ++i) {
+            (void)i;
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* tv = _meme_list_Token_get(tokens, i).value;
+                (void)tv;
+                if ((strcmp(tv, "(") == 0)) {
+                    p_d = (p_d + 1LL);
+                } else if ((strcmp(tv, ")") == 0)) {
+                    if ((p_d > 0LL)) {
+                        p_d = (p_d - 1LL);
+                    }
+                } else if ((strcmp(tv, "[") == 0)) {
+                    b_d = (b_d + 1LL);
+                } else if ((strcmp(tv, "]") == 0)) {
+                    if ((b_d > 0LL)) {
+                        b_d = (b_d - 1LL);
+                    }
+                } else if ((strcmp(tv, "{") == 0)) {
+                    c_d = (c_d + 1LL);
+                } else if ((strcmp(tv, "}") == 0)) {
+                    if ((c_d > 0LL)) {
+                        c_d = (c_d - 1LL);
+                    }
+                } else if (((((p_d == 0LL) && (b_d == 0LL)) && (c_d == 0LL)) && ((i == 0LL) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, ".") != 0)))) {
+                    if ((track_slice_to && (strcmp(tv, "slice") == 0))) {
+                        slice_skip = (slice_skip + 1LL);
+                    } else if ((strcmp(tv, target_kw) == 0)) {
+                        if ((track_slice_to && (slice_skip > 0LL))) {
+                            slice_skip = (slice_skip - 1LL);
+                        } else {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (-1LL);
+}
+
 static meme_list_Node parse_fn_params(meme_list_Token tokens, int64_t start_pos, int64_t end_pos) {
     (void)tokens;
     (void)start_pos;
@@ -5785,6 +7284,8 @@ static meme_list_Node parse_fn_params(meme_list_Token tokens, int64_t start_pos,
     (void)p_depth;
     int64_t b_depth = 0LL;
     (void)b_depth;
+    int64_t a_depth = 0LL;
+    (void)a_depth;
     int64_t cur_start = start_pos;
     (void)cur_start;
     {
@@ -5792,23 +7293,29 @@ static meme_list_Node parse_fn_params(meme_list_Token tokens, int64_t start_pos,
         int64_t _end = (end_pos - 1LL);
         for (int64_t i = _start; i <= _end; ++i) {
             (void)i;
-            const char* val = _meme_list_Token_get(tokens, i).value;
-            (void)val;
-            if ((strcmp(val, "(") == 0)) {
-                p_depth = (p_depth + 1LL);
-            } else if ((strcmp(val, ")") == 0)) {
-                p_depth = (p_depth - 1LL);
-            } else if ((strcmp(val, "[") == 0)) {
-                b_depth = (b_depth + 1LL);
-            } else if ((strcmp(val, "]") == 0)) {
-                b_depth = (b_depth - 1LL);
-            } else if ((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL))) {
-                if ((i > cur_start)) {
-                    Node p_node = parse_single_param(_meme_list_Token_copy(tokens), cur_start, i);
-                    (void)p_node;
-                    _meme_list_Node_append(&result, p_node);
+            if ((strcmp(_meme_list_Token_get(tokens, i).kind, "string") != 0)) {
+                const char* val = _meme_list_Token_get(tokens, i).value;
+                (void)val;
+                if ((strcmp(val, "(") == 0)) {
+                    p_depth = (p_depth + 1LL);
+                } else if ((strcmp(val, ")") == 0)) {
+                    p_depth = (p_depth - 1LL);
+                } else if ((strcmp(val, "[") == 0)) {
+                    b_depth = (b_depth + 1LL);
+                } else if ((strcmp(val, "]") == 0)) {
+                    b_depth = (b_depth - 1LL);
+                } else if (((strcmp(val, "<") == 0) && ((a_depth > 0LL) || ((i > start_pos) && ((((strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "List") == 0) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Set") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Map") == 0)) || (strcmp(_meme_list_Token_get(tokens, (i - 1LL)).value, "Optional") == 0)))))) {
+                    a_depth = (a_depth + 1LL);
+                } else if (((strcmp(val, ">") == 0) && (a_depth > 0LL))) {
+                    a_depth = (a_depth - 1LL);
+                } else if (((((strcmp(val, ",") == 0) && (p_depth == 0LL)) && (b_depth == 0LL)) && (a_depth == 0LL))) {
+                    if ((i > cur_start)) {
+                        Node p_node = parse_single_param(_meme_list_Token_copy(tokens), cur_start, i);
+                        (void)p_node;
+                        _meme_list_Node_append(&result, p_node);
+                    }
+                    cur_start = (i + 1LL);
                 }
-                cur_start = (i + 1LL);
             }
         }
     }
@@ -6093,29 +7600,37 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
                 idx = (idx + 1LL);
             }
         } else if ((strcmp(tok.value, "set") == 0)) {
-            int64_t to_pos = (-1LL);
-            (void)to_pos;
-            {
-                int64_t _start = 1LL;
-                int64_t _end = (num_toks - 1LL);
-                for (int64_t i = _start; i <= _end; ++i) {
-                    (void)i;
-                    if ((strcmp(_meme_list_Token_get(l_tokens, i).value, "to") == 0)) {
-                        to_pos = i;
-                        break;
-                    }
+            if ((((((num_toks >= 3LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "environment") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).kind, "string") != 0)) && ((strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "variable") == 0) || (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "var") == 0)))) {
+                int64_t to_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 3LL, num_toks, "to", true);
+                (void)to_pos;
+                if (((to_pos > 3LL) && ((to_pos + 1LL) < num_toks))) {
+                    is_handled = true;
+                    ParseExprResult vn_res = parse_expr(_meme_list_Token_copy(l_tokens), 3LL, to_pos);
+                    (void)vn_res;
+                    ParseExprResult val_res = parse_expr(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
+                    (void)val_res;
+                    meme_list_Node ch_list = _meme_list_Node_new();
+                    (void)ch_list;
+                    _meme_list_Node_append(&ch_list, val_res.node);
+                    Node stmt_node = make_node("set_env_var", "", stmt_line, _meme_opt_Node_some(vn_res.node), _meme_list_Node_copy(ch_list));
+                    (void)stmt_node;
+                    _meme_list_Node_append(&statements, stmt_node);
+                    idx = (idx + 1LL);
                 }
-            }
-            if ((to_pos != (-1LL))) {
-                is_handled = true;
-                const char* target_str = tokens_to_string(_meme_list_Token_copy(l_tokens), 1LL, to_pos);
-                (void)target_str;
-                ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
-                (void)expr_res;
-                Node stmt_node = make_node("assign", target_str, stmt_line, _meme_opt_Node_some(expr_res.node), _meme_list_Node_copy(empty_nodes));
-                (void)stmt_node;
-                _meme_list_Node_append(&statements, stmt_node);
-                idx = (idx + 1LL);
+            } else {
+                int64_t to_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 1LL, num_toks, "to", true);
+                (void)to_pos;
+                if ((to_pos != (-1LL))) {
+                    is_handled = true;
+                    const char* target_str = tokens_to_string(_meme_list_Token_copy(l_tokens), 1LL, to_pos);
+                    (void)target_str;
+                    ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
+                    (void)expr_res;
+                    Node stmt_node = make_node("assign", target_str, stmt_line, _meme_opt_Node_some(expr_res.node), _meme_list_Node_copy(empty_nodes));
+                    (void)stmt_node;
+                    _meme_list_Node_append(&statements, stmt_node);
+                    idx = (idx + 1LL);
+                }
             }
         } else if ((strcmp(tok.value, "print") == 0)) {
             is_handled = true;
@@ -6359,60 +7874,35 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
                 }
             }
         } else if (((strcmp(tok.value, "add") == 0) || (strcmp(tok.value, "append") == 0))) {
-            int64_t to_pos = (-1LL);
+            int64_t to_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 1LL, num_toks, "to", true);
             (void)to_pos;
-            {
-                int64_t _start = 1LL;
-                int64_t _end = (num_toks - 1LL);
-                for (int64_t i = _start; i <= _end; ++i) {
-                    (void)i;
-                    if ((strcmp(_meme_list_Token_get(l_tokens, i).value, "to") == 0)) {
-                        to_pos = i;
-                        break;
-                    }
-                }
-            }
             if ((to_pos != (-1LL))) {
                 is_handled = true;
-                ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, to_pos);
-                (void)expr_res;
-                const char* target_str = tokens_to_string(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
-                (void)target_str;
-                Node stmt_node = make_node("add", target_str, stmt_line, _meme_opt_Node_some(expr_res.node), _meme_list_Node_copy(empty_nodes));
-                (void)stmt_node;
-                _meme_list_Node_append(&statements, stmt_node);
+                if (((((to_pos + 2LL) < num_toks) && (strcmp(_meme_list_Token_get(l_tokens, (to_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, (to_pos + 1LL)).value, "file") == 0))) {
+                    ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, to_pos);
+                    (void)expr_res;
+                    ParseExprResult fp_res = parse_expr(_meme_list_Token_copy(l_tokens), (to_pos + 2LL), num_toks);
+                    (void)fp_res;
+                    meme_list_Node ch_list = _meme_list_Node_new();
+                    (void)ch_list;
+                    _meme_list_Node_append(&ch_list, fp_res.node);
+                    Node stmt_node = make_node("append-file", "", stmt_line, _meme_opt_Node_some(expr_res.node), _meme_list_Node_copy(ch_list));
+                    (void)stmt_node;
+                    _meme_list_Node_append(&statements, stmt_node);
+                } else {
+                    ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, to_pos);
+                    (void)expr_res;
+                    const char* target_str = tokens_to_string(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
+                    (void)target_str;
+                    Node stmt_node = make_node("add", target_str, stmt_line, _meme_opt_Node_some(expr_res.node), _meme_list_Node_copy(empty_nodes));
+                    (void)stmt_node;
+                    _meme_list_Node_append(&statements, stmt_node);
+                }
                 idx = (idx + 1LL);
             }
         } else if ((strcmp(tok.value, "subtract") == 0)) {
-            int64_t from_pos = (-1LL);
+            int64_t from_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 1LL, num_toks, "from", false);
             (void)from_pos;
-            int64_t p_d = 0LL;
-            (void)p_d;
-            int64_t b_d = 0LL;
-            (void)b_d;
-            {
-                int64_t _start = 1LL;
-                int64_t _end = (num_toks - 1LL);
-                for (int64_t i = _start; i <= _end; ++i) {
-                    (void)i;
-                    const char* tv = _meme_list_Token_get(l_tokens, i).value;
-                    (void)tv;
-                    if ((strcmp(_meme_list_Token_get(l_tokens, i).kind, "string") != 0)) {
-                        if ((strcmp(tv, "(") == 0)) {
-                            p_d = (p_d + 1LL);
-                        } else if ((strcmp(tv, ")") == 0)) {
-                            p_d = (p_d - 1LL);
-                        } else if ((strcmp(tv, "[") == 0)) {
-                            b_d = (b_d + 1LL);
-                        } else if ((strcmp(tv, "]") == 0)) {
-                            b_d = (b_d - 1LL);
-                        } else if ((((strcmp(tv, "from") == 0) && (p_d == 0LL)) && (b_d == 0LL))) {
-                            from_pos = i;
-                            break;
-                        }
-                    }
-                }
-            }
             if (((from_pos > 1LL) && ((from_pos + 1LL) < num_toks))) {
                 is_handled = true;
                 ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, from_pos);
@@ -6435,19 +7925,8 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
             _meme_list_Node_append(&statements, stmt_node);
             idx = (idx + 1LL);
         } else if ((strcmp(tok.value, "remove") == 0)) {
-            int64_t from_pos = (-1LL);
+            int64_t from_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 1LL, num_toks, "from", false);
             (void)from_pos;
-            {
-                int64_t _start = 1LL;
-                int64_t _end = (num_toks - 1LL);
-                for (int64_t i = _start; i <= _end; ++i) {
-                    (void)i;
-                    if ((strcmp(_meme_list_Token_get(l_tokens, i).value, "from") == 0)) {
-                        from_pos = i;
-                        break;
-                    }
-                }
-            }
             if ((from_pos != (-1LL))) {
                 is_handled = true;
                 const char* target_str = tokens_to_string(_meme_list_Token_copy(l_tokens), (from_pos + 1LL), num_toks);
@@ -6522,15 +8001,39 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
                 (void)as_pos;
                 int64_t file_pos = (-1LL);
                 (void)file_pos;
+                int64_t p_d = 0LL;
+                (void)p_d;
+                int64_t b_d = 0LL;
+                (void)b_d;
+                int64_t c_d = 0LL;
+                (void)c_d;
                 {
                     int64_t _start = 1LL;
                     int64_t _end = (num_toks - 1LL);
                     for (int64_t i = _start; i <= _end; ++i) {
                         (void)i;
-                        if ((strcmp(_meme_list_Token_get(l_tokens, i).value, "as") == 0)) {
-                            as_pos = i;
-                        } else if ((strcmp(_meme_list_Token_get(l_tokens, i).value, "file") == 0)) {
-                            file_pos = i;
+                        if ((strcmp(_meme_list_Token_get(l_tokens, i).kind, "string") != 0)) {
+                            const char* tv = _meme_list_Token_get(l_tokens, i).value;
+                            (void)tv;
+                            if ((strcmp(tv, "(") == 0)) {
+                                p_d = (p_d + 1LL);
+                            } else if ((strcmp(tv, ")") == 0)) {
+                                p_d = (p_d - 1LL);
+                            } else if ((strcmp(tv, "[") == 0)) {
+                                b_d = (b_d + 1LL);
+                            } else if ((strcmp(tv, "]") == 0)) {
+                                b_d = (b_d - 1LL);
+                            } else if ((strcmp(tv, "{") == 0)) {
+                                c_d = (c_d + 1LL);
+                            } else if ((strcmp(tv, "}") == 0)) {
+                                c_d = (c_d - 1LL);
+                            } else if ((((p_d == 0LL) && (b_d == 0LL)) && (c_d == 0LL))) {
+                                if (((strcmp(tv, "as") == 0) && (as_pos == (-1LL)))) {
+                                    as_pos = i;
+                                } else if ((strcmp(tv, "file") == 0)) {
+                                    file_pos = i;
+                                }
+                            }
                         }
                     }
                 }
@@ -6562,6 +8065,140 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
                 _meme_list_Node_append(&statements, stmt_node);
                 idx = (idx + 1LL);
             }
+        } else if (((((((strcmp(tok.value, "copy") == 0) || (strcmp(tok.value, "move") == 0)) || (strcmp(tok.value, "rename") == 0)) && (num_toks >= 5LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "file") == 0))) {
+            int64_t to_pos = find_top_level_kw(_meme_list_Token_copy(l_tokens), 2LL, num_toks, "to", true);
+            (void)to_pos;
+            if (((to_pos > 2LL) && ((to_pos + 1LL) < num_toks))) {
+                is_handled = true;
+                ParseExprResult src_res = parse_expr(_meme_list_Token_copy(l_tokens), 2LL, to_pos);
+                (void)src_res;
+                ParseExprResult dst_res = parse_expr(_meme_list_Token_copy(l_tokens), (to_pos + 1LL), num_toks);
+                (void)dst_res;
+                meme_list_Node ch_list = _meme_list_Node_new();
+                (void)ch_list;
+                _meme_list_Node_append(&ch_list, dst_res.node);
+                Node stmt_node = make_node(_meme_str_concat(tok.value, "-file"), "", stmt_line, _meme_opt_Node_some(src_res.node), _meme_list_Node_copy(ch_list));
+                (void)stmt_node;
+                _meme_list_Node_append(&statements, stmt_node);
+                idx = (idx + 1LL);
+            }
+        } else if (((((strcmp(tok.value, "create") == 0) && (num_toks > 2LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "directory") == 0))) {
+            is_handled = true;
+            ParseExprResult p_res = parse_expr(_meme_list_Token_copy(l_tokens), 2LL, num_toks);
+            (void)p_res;
+            Node stmt_node = make_node("create-dir", "", stmt_line, _meme_opt_Node_some(p_res.node), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if (((((strcmp(tok.value, "change") == 0) && (num_toks > 2LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "directory") == 0))) {
+            is_handled = true;
+            ParseExprResult p_res = parse_expr(_meme_list_Token_copy(l_tokens), 2LL, num_toks);
+            (void)p_res;
+            Node stmt_node = make_node("change_dir", "", stmt_line, _meme_opt_Node_some(p_res.node), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if (((((strcmp(tok.value, "fail") == 0) && (num_toks > 2LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "with") == 0))) {
+            is_handled = true;
+            ParseExprResult m_res = parse_expr(_meme_list_Token_copy(l_tokens), 2LL, num_toks);
+            (void)m_res;
+            Node stmt_node = make_node("fail", "", stmt_line, _meme_opt_Node_some(m_res.node), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if ((((strcmp(tok.value, "sort") == 0) && ((num_toks == 2LL) || ((num_toks == 3LL) && ((strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "ascending") == 0) || (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "descending") == 0))))) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0))) {
+            is_handled = true;
+            const char* dir = "ascending";
+            (void)dir;
+            if ((num_toks == 3LL)) {
+                dir = _meme_list_Token_get(l_tokens, 2LL).value;
+            }
+            Node tgt_node = make_leaf("identifier", _meme_list_Token_get(l_tokens, 1LL).value, stmt_line);
+            (void)tgt_node;
+            Node stmt_node = make_node("sort", dir, stmt_line, _meme_opt_Node_some(tgt_node), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if ((((((strcmp(tok.value, "filter") == 0) && (num_toks >= 4LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "where") == 0))) {
+            is_handled = true;
+            ParseExprResult pred_res = parse_expr(_meme_list_Token_copy(l_tokens), 3LL, num_toks);
+            (void)pred_res;
+            Node stmt_node = make_node("filter", _meme_list_Token_get(l_tokens, 1LL).value, stmt_line, _meme_opt_Node_some(pred_res.node), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if (((strcmp(tok.value, "match") == 0) && (num_toks >= 2LL))) {
+            is_handled = true;
+            int64_t tgt_end = num_toks;
+            (void)tgt_end;
+            if ((strcmp(_meme_list_Token_get(l_tokens, (num_toks - 1LL)).value, ":") == 0)) {
+                tgt_end = (num_toks - 1LL);
+            }
+            ParseExprResult tgt_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, tgt_end);
+            (void)tgt_res;
+            meme_list_Node cases = _meme_list_Node_new();
+            (void)cases;
+            idx = (idx + 1LL);
+            while ((idx < end_idx)) {
+                if (((((int64_t)(_meme_list_Line_get(lines, idx).tokens).len) == 0LL) || (strcmp(_meme_list_Token_get(_meme_list_Line_get(lines, idx).tokens, 0LL).kind, "comment") == 0))) {
+                    idx = (idx + 1LL);
+                } else {
+                    break;
+                }
+            }
+            if (((idx < end_idx) && (_meme_list_Line_get(lines, idx).col > col))) {
+                int64_t case_col = _meme_list_Line_get(lines, idx).col;
+                (void)case_col;
+                while ((idx < end_idx)) {
+                    Line cl = _meme_list_Line_get(lines, idx);
+                    (void)cl;
+                    if ((cl.col < case_col)) {
+                        break;
+                    }
+                    if (((((int64_t)(cl.tokens).len) == 0LL) || (strcmp(_meme_list_Token_get(cl.tokens, 0LL).kind, "comment") == 0))) {
+                        idx = (idx + 1LL);
+                        continue;
+                    }
+                    if ((cl.col == case_col)) {
+                        meme_list_Token c_toks = cl.tokens;
+                        (void)c_toks;
+                        int64_t c_num = ((int64_t)(c_toks).len);
+                        (void)c_num;
+                        int64_t c_line = cl.line;
+                        (void)c_line;
+                        if (((strcmp(_meme_list_Token_get(c_toks, 0LL).value, "when") == 0) && (c_num >= 2LL))) {
+                            int64_t val_end = c_num;
+                            (void)val_end;
+                            if ((strcmp(_meme_list_Token_get(c_toks, (c_num - 1LL)).value, ":") == 0)) {
+                                val_end = (c_num - 1LL);
+                            }
+                            ParseExprResult val_res = parse_expr(_meme_list_Token_copy(c_toks), 1LL, val_end);
+                            (void)val_res;
+                            ParseStmtListResult body_res = parse_statements(_meme_list_Line_copy(lines), (idx + 1LL), end_idx, (case_col + 1LL));
+                            (void)body_res;
+                            Node c_node = make_node("case", "when", c_line, _meme_opt_Node_some(val_res.node), body_res.statements);
+                            (void)c_node;
+                            _meme_list_Node_append(&cases, c_node);
+                            idx = body_res.next_pos;
+                        } else if ((strcmp(_meme_list_Token_get(c_toks, 0LL).value, "otherwise") == 0)) {
+                            ParseStmtListResult body_res = parse_statements(_meme_list_Line_copy(lines), (idx + 1LL), end_idx, (case_col + 1LL));
+                            (void)body_res;
+                            Node c_node = make_block("case", "otherwise", c_line, body_res.statements);
+                            (void)c_node;
+                            _meme_list_Node_append(&cases, c_node);
+                            idx = body_res.next_pos;
+                            break;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Node stmt_node = make_node("match", "", stmt_line, _meme_opt_Node_some(tgt_res.node), _meme_list_Node_copy(cases));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
         }
         if ((!is_handled)) {
             const char* raw = tokens_to_string(_meme_list_Token_copy(l_tokens), 0LL, num_toks);
@@ -6615,6 +8252,26 @@ static meme_opt_Node parse_file(const char* path) {
     const char* content = _meme_opt_String_unwrap(content_opt);
     (void)content;
     return parse_source(content);
+}
+
+static bool is_builtin_record_name(const char* name) {
+    (void)name;
+    if ((strcmp(name, "ProcessResult") == 0)) {
+        return true;
+    }
+    return false;
+}
+
+static meme_list_RecordDef builtin_record_defs(void) {
+    meme_list_RecordDef out = _meme_list_RecordDef_new();
+    (void)out;
+    meme_list_FieldDef pr_fields = _meme_list_FieldDef_new();
+    (void)pr_fields;
+    _meme_list_FieldDef_append(&pr_fields, (FieldDef){ .name = "exit_code", .field_type = "Int" });
+    _meme_list_FieldDef_append(&pr_fields, (FieldDef){ .name = "stdout", .field_type = "String" });
+    _meme_list_FieldDef_append(&pr_fields, (FieldDef){ .name = "stderr", .field_type = "String" });
+    _meme_list_RecordDef_append(&out, (RecordDef){ .name = "ProcessResult", .fields = _meme_list_FieldDef_copy(pr_fields) });
+    return out;
 }
 
 static bool is_base_type(const char* t) {
@@ -6980,6 +8637,135 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             return ok_infer(_meme_opt_String_unwrap(opt_t));
         }
         return err_infer("unknown", expr.line, _meme_str_concat("unknown name ", expr.value));
+    }
+    if ((strcmp(ekind, "map") == 0)) {
+        int64_t num_entries = ((int64_t)(expr.children).len);
+        (void)num_entries;
+        if ((num_entries == 0LL)) {
+            return err_infer("unknown", expr.line, "cannot infer types of empty map literal {}; use empty Map<K, V>");
+        }
+        meme_list_TypeError errs = _meme_list_TypeError_new();
+        (void)errs;
+        Node first_entry = _meme_list_Node_get(expr.children, 0LL);
+        (void)first_entry;
+        if ((((int64_t)(first_entry.children).len) < 2LL)) {
+            return err_infer("unknown", expr.line, "invalid map entry");
+        }
+        InferResult k0_res = infer_expr(_meme_list_Node_get(first_entry.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)k0_res;
+        InferResult v0_res = infer_expr(_meme_list_Node_get(first_entry.children, 1LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)v0_res;
+        {
+            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(k0_res.errors);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                TypeError e = _meme_col.data[_meme_idx];
+                (void)e;
+                _meme_list_TypeError_append(&errs, e);
+            }
+        }
+        {
+            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(v0_res.errors);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                TypeError e = _meme_col.data[_meme_idx];
+                (void)e;
+                _meme_list_TypeError_append(&errs, e);
+            }
+        }
+        const char* k_t = k0_res.inferred_type;
+        (void)k_t;
+        const char* v_t = v0_res.inferred_type;
+        (void)v_t;
+        const char* map_t = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("Map<", k_t), ", "), v_t), ">");
+        (void)map_t;
+        if ((((strcmp(k_t, "unknown") != 0) && (strcmp(v_t, "unknown") != 0)) && (!is_valid_type(map_t, _meme_list_RecordDef_copy(records), "")))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("invalid map literal type ", map_t) });
+        }
+        {
+            int64_t _start = 1LL;
+            int64_t _end = (num_entries - 1LL);
+            for (int64_t i = _start; i <= _end; ++i) {
+                (void)i;
+                Node entry = _meme_list_Node_get(expr.children, i);
+                (void)entry;
+                if ((((int64_t)(entry.children).len) >= 2LL)) {
+                    InferResult kr = infer_expr(_meme_list_Node_get(entry.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                    (void)kr;
+                    InferResult vr = infer_expr(_meme_list_Node_get(entry.children, 1LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                    (void)vr;
+                    {
+                        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(kr.errors);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            TypeError e = _meme_col.data[_meme_idx];
+                            (void)e;
+                            _meme_list_TypeError_append(&errs, e);
+                        }
+                    }
+                    {
+                        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(vr.errors);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            TypeError e = _meme_col.data[_meme_idx];
+                            (void)e;
+                            _meme_list_TypeError_append(&errs, e);
+                        }
+                    }
+                    if ((((!types_compatible(k_t, kr.inferred_type)) && (strcmp(kr.inferred_type, "unknown") != 0)) && (strcmp(k_t, "unknown") != 0))) {
+                        _meme_list_TypeError_append(&errs, (TypeError){ .line = entry.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("map literal key expected ", k_t), ", got "), kr.inferred_type) });
+                    }
+                    if ((((!types_compatible(v_t, vr.inferred_type)) && (strcmp(vr.inferred_type, "unknown") != 0)) && (strcmp(v_t, "unknown") != 0))) {
+                        _meme_list_TypeError_append(&errs, (TypeError){ .line = entry.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("map literal value expected ", v_t), ", got "), vr.inferred_type) });
+                    }
+                }
+            }
+        }
+        return (InferResult){ .inferred_type = map_t, .errors = _meme_list_TypeError_copy(errs) };
+    }
+    if ((strcmp(ekind, "map_get_default") == 0)) {
+        if (((!(expr.child).present) || (((int64_t)(expr.children).len) < 2LL))) {
+            return ok_infer("unknown");
+        }
+        InferResult tgt_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)tgt_res;
+        InferResult key_res = infer_expr(_meme_list_Node_get(expr.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)key_res;
+        InferResult def_res = infer_expr(_meme_list_Node_get(expr.children, 1LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)def_res;
+        meme_list_TypeError errs = tgt_res.errors;
+        (void)errs;
+        {
+            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(key_res.errors);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                TypeError e = _meme_col.data[_meme_idx];
+                (void)e;
+                _meme_list_TypeError_append(&errs, e);
+            }
+        }
+        {
+            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(def_res.errors);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                TypeError e = _meme_col.data[_meme_idx];
+                (void)e;
+                _meme_list_TypeError_append(&errs, e);
+            }
+        }
+        const char* tgt_t = tgt_res.inferred_type;
+        (void)tgt_t;
+        if (_meme_starts_with(tgt_t, "Map<")) {
+            const char* k_t = map_key_type_of(tgt_t);
+            (void)k_t;
+            const char* v_t = map_val_type_of(tgt_t);
+            (void)v_t;
+            if (((!types_compatible(k_t, key_res.inferred_type)) && (strcmp(key_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("map key lookup expected ", k_t), ", got "), key_res.inferred_type) });
+            }
+            if (((!types_compatible(v_t, def_res.inferred_type)) && (strcmp(def_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("map default value expected ", v_t), ", got "), def_res.inferred_type) });
+            }
+            return (InferResult){ .inferred_type = v_t, .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(tgt_t, "unknown") != 0)) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("map default lookup requires Map target, got ", tgt_t) });
+        }
+        return (InferResult){ .inferred_type = "unknown", .errors = _meme_list_TypeError_copy(errs) };
     }
     if ((strcmp(ekind, "list") == 0)) {
         meme_list_TypeError empty_errs = _meme_list_TypeError_new();
@@ -7788,7 +9574,159 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             return ok_infer("String");
         }
         if ((strcmp(expr.value, "read_file") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((expr.child).present)) {
+                InferResult p_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)p_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(p_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(p_res.inferred_type, "String") != 0) && (strcmp(p_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read string from file requires String path, got ", p_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "String", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "read_file_lines") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((expr.child).present)) {
+                InferResult p_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)p_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(p_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(p_res.inferred_type, "String") != 0) && (strcmp(p_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read lines from file requires String path, got ", p_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "List<String>", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "list_files") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((expr.child).present)) {
+                InferResult p_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)p_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(p_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(p_res.inferred_type, "String") != 0) && (strcmp(p_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("list files in requires String path, got ", p_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "List<String>", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "env_var") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((expr.child).present)) {
+                InferResult v_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)v_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(v_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(v_res.inferred_type, "String") != 0) && (strcmp(v_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("environment variable name must be String, got ", v_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "Optional<String>", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "current_epoch") == 0)) {
+            return ok_infer("Int");
+        }
+        if ((strcmp(expr.value, "current_dir") == 0)) {
+            return ok_infer("String");
+        }
+        if ((strcmp(expr.value, "read_line_opt") == 0)) {
             return ok_infer("Optional<String>");
+        }
+        if ((strcmp(expr.value, "run_command") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if ((!(expr.child).present)) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = "run_command requires List<String> argv" });
+            } else {
+                InferResult a_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)a_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(a_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(a_res.inferred_type, "List<String>") != 0) && (strcmp(a_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("run_command requires List<String> argv, got ", a_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "Optional<ProcessResult>", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "run_interactive") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if ((!(expr.child).present)) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = "run_interactive requires List<String> argv" });
+            } else {
+                InferResult a_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)a_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(a_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(a_res.inferred_type, "List<String>") != 0) && (strcmp(a_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("run_interactive requires List<String> argv, got ", a_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "Optional<Int>", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "try_change_dir") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if ((!(expr.child).present)) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = "try_change_dir requires String path" });
+            } else {
+                InferResult p_res = infer_expr(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)p_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(p_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(p_res.inferred_type, "String") != 0) && (strcmp(p_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("try_change_dir requires String path, got ", p_res.inferred_type) });
+                }
+            }
+            return (InferResult){ .inferred_type = "Bool", .errors = _meme_list_TypeError_copy(errs) };
         }
         if ((strcmp(expr.value, "file_exists") == 0)) {
             return ok_infer("Bool");
@@ -7826,6 +9764,8 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             return ok_infer(_meme_str_concat(_meme_str_concat("List<", rjs_name), ">"));
         }
         if (_meme_starts_with(expr.value, "read_json_file: ")) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
             int64_t fj_len = _meme_str_len(expr.value);
             (void)fj_len;
             const char* fj_t = "";
@@ -7836,10 +9776,41 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             if (((((strcmp(fj_t, "List<Int>") != 0) && (strcmp(fj_t, "List<Float>") != 0)) && (strcmp(fj_t, "List<String>") != 0)) && (strcmp(fj_t, "List<Bool>") != 0))) {
                 return err_infer("unknown", expr.line, _meme_str_concat("invalid read json file list type: ", fj_t));
             }
-            if (((((int64_t)(expr.children).len) > 1LL) && (strcmp(_meme_list_Node_get(expr.children, 1LL).value, "nothing") == 0))) {
-                return ok_infer(_meme_str_concat(_meme_str_concat("Optional<", fj_t), ">"));
+            if ((((int64_t)(expr.children).len) > 0LL)) {
+                InferResult p_res = infer_expr(_meme_list_Node_get(expr.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)p_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(p_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(p_res.inferred_type, "String") != 0) && (strcmp(p_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read json file requires String path, got ", p_res.inferred_type) });
+                }
             }
-            return ok_infer(fj_t);
+            if ((((int64_t)(expr.children).len) > 1LL)) {
+                if ((strcmp(_meme_list_Node_get(expr.children, 1LL).kind, "nothing") == 0)) {
+                    return (InferResult){ .inferred_type = _meme_str_concat(_meme_str_concat("Optional<", fj_t), ">"), .errors = _meme_list_TypeError_copy(errs) };
+                }
+                InferResult d_res = infer_expr(_meme_list_Node_get(expr.children, 1LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)d_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(d_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((!types_compatible(fj_t, d_res.inferred_type)) && (strcmp(d_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("read json file fallback must have type ", fj_t), ", got "), d_res.inferred_type) });
+                }
+                return (InferResult){ .inferred_type = fj_t, .errors = _meme_list_TypeError_copy(errs) };
+            }
+            return (InferResult){ .inferred_type = fj_t, .errors = _meme_list_TypeError_copy(errs) };
         }
         return ok_infer("unknown");
     }
@@ -7940,8 +9911,35 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 }
                 return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(errs) };
             }
+            if (((strcmp(_meme_list_Node_get(expr.children, 0LL).kind, "builtin") == 0) && (strcmp(_meme_list_Node_get(expr.children, 0LL).value, "read_file") == 0))) {
+                if ((((strcmp(_meme_list_Node_get(expr.children, 1LL).kind, "nothing") == 0) || (strcmp(right_t, "nothing") == 0)) || (strcmp(right_t, "Optional<Void>") == 0))) {
+                    return (InferResult){ .inferred_type = "Optional<String>", .errors = _meme_list_TypeError_copy(errs) };
+                }
+                if (((strcmp(right_t, "String") != 0) && (strcmp(right_t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read string from file or else default must be String, got ", right_t) });
+                }
+                return (InferResult){ .inferred_type = "String", .errors = _meme_list_TypeError_copy(errs) };
+            }
+            if (((strcmp(_meme_list_Node_get(expr.children, 0LL).kind, "builtin") == 0) && (strcmp(_meme_list_Node_get(expr.children, 0LL).value, "read_file_lines") == 0))) {
+                if ((((strcmp(_meme_list_Node_get(expr.children, 1LL).kind, "nothing") == 0) || (strcmp(right_t, "nothing") == 0)) || (strcmp(right_t, "Optional<Void>") == 0))) {
+                    return (InferResult){ .inferred_type = "Optional<List<String>>", .errors = _meme_list_TypeError_copy(errs) };
+                }
+                if (((!types_compatible("List<String>", right_t)) && (strcmp(right_t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read lines from file or else default must be List<String>, got ", right_t) });
+                }
+                return (InferResult){ .inferred_type = "List<String>", .errors = _meme_list_TypeError_copy(errs) };
+            }
+            if (((strcmp(_meme_list_Node_get(expr.children, 0LL).kind, "builtin") == 0) && (strcmp(_meme_list_Node_get(expr.children, 0LL).value, "read_line_opt") == 0))) {
+                if ((((strcmp(_meme_list_Node_get(expr.children, 1LL).kind, "nothing") == 0) || (strcmp(right_t, "nothing") == 0)) || (strcmp(right_t, "Optional<Void>") == 0))) {
+                    return (InferResult){ .inferred_type = "Optional<String>", .errors = _meme_list_TypeError_copy(errs) };
+                }
+                if (((strcmp(right_t, "String") != 0) && (strcmp(right_t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("read_line_opt fallback must have type String, got ", right_t) });
+                }
+                return (InferResult){ .inferred_type = "String", .errors = _meme_list_TypeError_copy(errs) };
+            }
             if (_meme_starts_with(left_t, "Optional<")) {
-                if (((strcmp(right_t, "nothing") == 0) || (strcmp(right_t, "Optional<Void>") == 0))) {
+                if ((((strcmp(_meme_list_Node_get(expr.children, 1LL).kind, "nothing") == 0) || (strcmp(right_t, "nothing") == 0)) || (strcmp(right_t, "Optional<Void>") == 0))) {
                     return (InferResult){ .inferred_type = left_t, .errors = _meme_list_TypeError_copy(errs) };
                 }
                 const char* opt_inner = element_type_of(left_t);
@@ -7969,6 +9967,20 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             }
             if (((strcmp(right_t, "String") != 0) && (strcmp(right_t, "unknown") != 0))) {
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(op, " operand must be String, got "), right_t) });
+            }
+            return (InferResult){ .inferred_type = "Bool", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(op, "has key") == 0)) {
+            if (_meme_starts_with(left_t, "Map<")) {
+                const char* k_t = map_key_type_of(left_t);
+                (void)k_t;
+                if ((((!types_compatible(k_t, right_t)) && (strcmp(right_t, "unknown") != 0)) && (strcmp(k_t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("map key check expected ", k_t), ", got "), right_t) });
+                }
+                return (InferResult){ .inferred_type = "Bool", .errors = _meme_list_TypeError_copy(errs) };
+            }
+            if ((strcmp(left_t, "unknown") != 0)) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("has key requires Map target, got ", left_t) });
             }
             return (InferResult){ .inferred_type = "Bool", .errors = _meme_list_TypeError_copy(errs) };
         }
@@ -8011,6 +10023,58 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
     return ok_infer("unknown");
 }
 
+static const char* find_filter_item_var(Node expr, meme_list_VarSymbol symbols) {
+    (void)expr;
+    (void)symbols;
+    if ((strcmp(expr.kind, "identifier") == 0)) {
+        if (((strcmp(expr.value, "true") != 0) && (strcmp(expr.value, "false") != 0))) {
+            meme_opt_String opt_s = lookup_symbol(_meme_list_VarSymbol_copy(symbols), expr.value);
+            (void)opt_s;
+            if ((!(opt_s).present)) {
+                return expr.value;
+            }
+        }
+        return "";
+    }
+    if ((strcmp(expr.kind, "record_init") == 0)) {
+        {
+            meme_list_Node _meme_col = _meme_list_Node_copy(expr.children);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                Node f = _meme_col.data[_meme_idx];
+                (void)f;
+                if (((f.child).present)) {
+                    const char* found = find_filter_item_var(_meme_opt_Node_unwrap(f.child), _meme_list_VarSymbol_copy(symbols));
+                    (void)found;
+                    if ((_meme_str_len(found) > 0LL)) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+    if (((expr.child).present)) {
+        const char* found = find_filter_item_var(_meme_opt_Node_unwrap(expr.child), _meme_list_VarSymbol_copy(symbols));
+        (void)found;
+        if ((_meme_str_len(found) > 0LL)) {
+            return found;
+        }
+    }
+    {
+        meme_list_Node _meme_col = _meme_list_Node_copy(expr.children);
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            Node c = _meme_col.data[_meme_idx];
+            (void)c;
+            const char* found = find_filter_item_var(Node_copy(c), _meme_list_VarSymbol_copy(symbols));
+            (void)found;
+            if ((_meme_str_len(found) > 0LL)) {
+                return found;
+            }
+        }
+    }
+    return "";
+}
+
 static bool block_returns_on_all_paths(meme_list_Node stmts) {
     (void)stmts;
     {
@@ -8031,7 +10095,7 @@ static bool stmt_returns_on_all_paths(Node s) {
     if ((strcmp(s.kind, "return") == 0)) {
         return true;
     }
-    if ((strcmp(s.kind, "exit") == 0)) {
+    if (((strcmp(s.kind, "exit") == 0) || (strcmp(s.kind, "fail") == 0))) {
         return true;
     }
     if ((strcmp(s.kind, "if") == 0)) {
@@ -8059,7 +10123,277 @@ static bool stmt_returns_on_all_paths(Node s) {
         }
         return true;
     }
+    if ((strcmp(s.kind, "match") == 0)) {
+        bool has_when = false;
+        (void)has_when;
+        bool has_otherwise = false;
+        (void)has_otherwise;
+        {
+            meme_list_Node _meme_col = _meme_list_Node_copy(s.children);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                Node c = _meme_col.data[_meme_idx];
+                (void)c;
+                if ((strcmp(c.kind, "case") == 0)) {
+                    if ((strcmp(c.value, "when") == 0)) {
+                        has_when = true;
+                        if ((!block_returns_on_all_paths(c.children))) {
+                            return false;
+                        }
+                    } else if ((strcmp(c.value, "otherwise") == 0)) {
+                        has_otherwise = true;
+                        if ((!block_returns_on_all_paths(c.children))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return (has_when && has_otherwise);
+    }
     return false;
+}
+
+static meme_list_TypeError validate_json_field_type(const char* ftype, const char* fname, const char* rec_name, meme_list_RecordDef records, meme_list_String visited, int64_t line) {
+    (void)ftype;
+    (void)fname;
+    (void)rec_name;
+    (void)records;
+    (void)visited;
+    (void)line;
+    meme_list_TypeError errs = _meme_list_TypeError_new();
+    (void)errs;
+    const char* base_t = ftype;
+    (void)base_t;
+    if ((_meme_starts_with(ftype, "Optional<") && _meme_ends_with_ci(ftype, ">"))) {
+        base_t = element_type_of(ftype);
+    }
+    if (has_record(_meme_list_RecordDef_copy(records), base_t)) {
+        bool seen = false;
+        (void)seen;
+        {
+            meme_list_String _meme_col = _meme_list_String_copy(visited);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                const char* v = _meme_col.data[_meme_idx];
+                (void)v;
+                if ((strcmp(v, base_t) == 0)) {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        if ((!seen)) {
+            meme_list_String next_vis = _meme_list_String_copy(visited);
+            (void)next_vis;
+            _meme_list_String_append(&next_vis, base_t);
+            meme_opt_RecordDef r_opt = find_record(_meme_list_RecordDef_copy(records), base_t);
+            (void)r_opt;
+            if (((r_opt).present)) {
+                RecordDef sub_rec = _meme_opt_RecordDef_unwrap(r_opt);
+                (void)sub_rec;
+                {
+                    meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(sub_rec.fields);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        FieldDef sf = _meme_col.data[_meme_idx];
+                        (void)sf;
+                        meme_list_TypeError sub_errs = validate_json_field_type(sf.field_type, sf.name, base_t, _meme_list_RecordDef_copy(records), _meme_list_String_copy(next_vis), line);
+                        (void)sub_errs;
+                        {
+                            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sub_errs);
+                            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                TypeError se = _meme_col.data[_meme_idx];
+                                (void)se;
+                                _meme_list_TypeError_append(&errs, se);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return errs;
+    }
+    if (((((strcmp(base_t, "Int") == 0) || (strcmp(base_t, "Float") == 0)) || (strcmp(base_t, "String") == 0)) || (strcmp(base_t, "Bool") == 0))) {
+        return errs;
+    }
+    if ((_meme_starts_with(base_t, "List<") && _meme_ends_with_ci(base_t, ">"))) {
+        const char* el_t = element_type_of(base_t);
+        (void)el_t;
+        const char* el_base = el_t;
+        (void)el_base;
+        if ((_meme_starts_with(el_t, "Optional<") && _meme_ends_with_ci(el_t, ">"))) {
+            el_base = element_type_of(el_t);
+        }
+        if (has_record(_meme_list_RecordDef_copy(records), el_base)) {
+            bool seen = false;
+            (void)seen;
+            {
+                meme_list_String _meme_col = _meme_list_String_copy(visited);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    const char* v = _meme_col.data[_meme_idx];
+                    (void)v;
+                    if ((strcmp(v, el_base) == 0)) {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if ((!seen)) {
+                meme_list_String next_vis = _meme_list_String_copy(visited);
+                (void)next_vis;
+                _meme_list_String_append(&next_vis, el_base);
+                meme_opt_RecordDef r_opt = find_record(_meme_list_RecordDef_copy(records), el_base);
+                (void)r_opt;
+                if (((r_opt).present)) {
+                    RecordDef sub_rec = _meme_opt_RecordDef_unwrap(r_opt);
+                    (void)sub_rec;
+                    {
+                        meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(sub_rec.fields);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            FieldDef sf = _meme_col.data[_meme_idx];
+                            (void)sf;
+                            meme_list_TypeError sub_errs = validate_json_field_type(sf.field_type, sf.name, el_base, _meme_list_RecordDef_copy(records), _meme_list_String_copy(next_vis), line);
+                            (void)sub_errs;
+                            {
+                                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sub_errs);
+                                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                    TypeError se = _meme_col.data[_meme_idx];
+                                    (void)se;
+                                    _meme_list_TypeError_append(&errs, se);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return errs;
+        }
+        if (((((strcmp(el_base, "Int") == 0) || (strcmp(el_base, "Float") == 0)) || (strcmp(el_base, "String") == 0)) || (strcmp(el_base, "Bool") == 0))) {
+            return errs;
+        }
+        _meme_list_TypeError_append(&errs, (TypeError){ .line = line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("write json record ", rec_name), " field "), fname), " has unsupported List element type "), el_t), " in JSON") });
+        return errs;
+    }
+    if ((_meme_starts_with(base_t, "Set<") && _meme_ends_with_ci(base_t, ">"))) {
+        const char* el_t = element_type_of(base_t);
+        (void)el_t;
+        if (has_record(_meme_list_RecordDef_copy(records), el_t)) {
+            bool seen = false;
+            (void)seen;
+            {
+                meme_list_String _meme_col = _meme_list_String_copy(visited);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    const char* v = _meme_col.data[_meme_idx];
+                    (void)v;
+                    if ((strcmp(v, el_t) == 0)) {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if ((!seen)) {
+                meme_list_String next_vis = _meme_list_String_copy(visited);
+                (void)next_vis;
+                _meme_list_String_append(&next_vis, el_t);
+                meme_opt_RecordDef r_opt = find_record(_meme_list_RecordDef_copy(records), el_t);
+                (void)r_opt;
+                if (((r_opt).present)) {
+                    RecordDef sub_rec = _meme_opt_RecordDef_unwrap(r_opt);
+                    (void)sub_rec;
+                    {
+                        meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(sub_rec.fields);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            FieldDef sf = _meme_col.data[_meme_idx];
+                            (void)sf;
+                            meme_list_TypeError sub_errs = validate_json_field_type(sf.field_type, sf.name, el_t, _meme_list_RecordDef_copy(records), _meme_list_String_copy(next_vis), line);
+                            (void)sub_errs;
+                            {
+                                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sub_errs);
+                                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                    TypeError se = _meme_col.data[_meme_idx];
+                                    (void)se;
+                                    _meme_list_TypeError_append(&errs, se);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return errs;
+        }
+        if (((((strcmp(el_t, "Int") == 0) || (strcmp(el_t, "Float") == 0)) || (strcmp(el_t, "String") == 0)) || (strcmp(el_t, "Bool") == 0))) {
+            return errs;
+        }
+        _meme_list_TypeError_append(&errs, (TypeError){ .line = line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("write json record ", rec_name), " field "), fname), " has unsupported Set element type "), el_t), " in JSON") });
+        return errs;
+    }
+    if ((_meme_starts_with(base_t, "Map<") && _meme_ends_with_ci(base_t, ">"))) {
+        const char* kt = map_key_type_of(base_t);
+        (void)kt;
+        const char* vt = map_val_type_of(base_t);
+        (void)vt;
+        if (((strcmp(kt, "String") != 0) && (strcmp(kt, "Int") != 0))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("write json record ", rec_name), " field "), fname), " Map key must be String or Int in JSON, got "), kt) });
+            return errs;
+        }
+        const char* v_base = vt;
+        (void)v_base;
+        if ((_meme_starts_with(vt, "Optional<") && _meme_ends_with_ci(vt, ">"))) {
+            v_base = element_type_of(vt);
+        }
+        if (has_record(_meme_list_RecordDef_copy(records), v_base)) {
+            bool seen = false;
+            (void)seen;
+            {
+                meme_list_String _meme_col = _meme_list_String_copy(visited);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    const char* v = _meme_col.data[_meme_idx];
+                    (void)v;
+                    if ((strcmp(v, v_base) == 0)) {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if ((!seen)) {
+                meme_list_String next_vis = _meme_list_String_copy(visited);
+                (void)next_vis;
+                _meme_list_String_append(&next_vis, v_base);
+                meme_opt_RecordDef r_opt = find_record(_meme_list_RecordDef_copy(records), v_base);
+                (void)r_opt;
+                if (((r_opt).present)) {
+                    RecordDef sub_rec = _meme_opt_RecordDef_unwrap(r_opt);
+                    (void)sub_rec;
+                    {
+                        meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(sub_rec.fields);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            FieldDef sf = _meme_col.data[_meme_idx];
+                            (void)sf;
+                            meme_list_TypeError sub_errs = validate_json_field_type(sf.field_type, sf.name, v_base, _meme_list_RecordDef_copy(records), _meme_list_String_copy(next_vis), line);
+                            (void)sub_errs;
+                            {
+                                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sub_errs);
+                                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                    TypeError se = _meme_col.data[_meme_idx];
+                                    (void)se;
+                                    _meme_list_TypeError_append(&errs, se);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return errs;
+        }
+        if (((((strcmp(v_base, "Int") == 0) || (strcmp(v_base, "Float") == 0)) || (strcmp(v_base, "String") == 0)) || (strcmp(v_base, "Bool") == 0))) {
+            return errs;
+        }
+        if (((_meme_starts_with(v_base, "List<") || _meme_starts_with(v_base, "Set<")) || _meme_starts_with(v_base, "Map<"))) {
+            return validate_json_field_type(v_base, fname, rec_name, _meme_list_RecordDef_copy(records), _meme_list_String_copy(visited), line);
+        }
+        _meme_list_TypeError_append(&errs, (TypeError){ .line = line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("write json record ", rec_name), " field "), fname), " has unsupported Map value type "), vt), " in JSON") });
+        return errs;
+    }
+    _meme_list_TypeError_append(&errs, (TypeError){ .line = line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("write json record ", rec_name), " field "), fname), " has unsupported type "), ftype), " in JSON") });
+    return errs;
 }
 
 static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_list_RecordDef records, meme_list_FnDef functions, int64_t current_depth, const char* enclosing_ret, bool in_loop) {
@@ -8766,6 +11100,269 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
         if ((((current_depth > 0LL) || (_meme_str_len(enclosing_ret) > 0LL)) || in_loop)) {
             _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "use statement is only allowed at the top level" });
         }
+    } else if ((strcmp(skind, "write") == 0)) {
+        if ((((int64_t)(stmt.children).len) > 0LL)) {
+            InferResult fp_res = infer_expr(_meme_list_Node_get(stmt.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)fp_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(fp_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(fp_res.inferred_type, "String") != 0) && (strcmp(fp_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("write filepath must be String, got ", fp_res.inferred_type) });
+            }
+        }
+        if (((stmt.child).present)) {
+            InferResult tgt_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)tgt_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(tgt_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if ((strcmp(stmt.value, "file") == 0)) {
+                if (((strcmp(tgt_res.inferred_type, "String") != 0) && (strcmp(tgt_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("write file requires String content, got ", tgt_res.inferred_type) });
+                }
+            } else {
+                const char* tgt_t = tgt_res.inferred_type;
+                (void)tgt_t;
+                if ((strcmp(tgt_t, "unknown") != 0)) {
+                    const char* rec_name = "";
+                    (void)rec_name;
+                    if (has_record(_meme_list_RecordDef_copy(records), tgt_t)) {
+                        rec_name = tgt_t;
+                    } else if ((_meme_starts_with(tgt_t, "List<") && _meme_ends_with_ci(tgt_t, ">"))) {
+                        const char* el_rec = element_type_of(tgt_t);
+                        (void)el_rec;
+                        if (has_record(_meme_list_RecordDef_copy(records), el_rec)) {
+                            rec_name = el_rec;
+                        }
+                    }
+                    if ((_meme_str_len(rec_name) == 0LL)) {
+                        _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("write json target must be a Record or List<Record>, got ", tgt_t) });
+                    } else {
+                        meme_opt_RecordDef wrec_opt = find_record(_meme_list_RecordDef_copy(records), rec_name);
+                        (void)wrec_opt;
+                        if (((wrec_opt).present)) {
+                            RecordDef wrec = _meme_opt_RecordDef_unwrap(wrec_opt);
+                            (void)wrec;
+                            meme_list_String init_vis = _meme_list_String_new();
+                            (void)init_vis;
+                            _meme_list_String_append(&init_vis, rec_name);
+                            {
+                                meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(wrec.fields);
+                                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                    FieldDef wf = _meme_col.data[_meme_idx];
+                                    (void)wf;
+                                    meme_list_TypeError wf_errs = validate_json_field_type(wf.field_type, wf.name, rec_name, _meme_list_RecordDef_copy(records), _meme_list_String_copy(init_vis), stmt.line);
+                                    (void)wf_errs;
+                                    {
+                                        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(wf_errs);
+                                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                            TypeError wfe = _meme_col.data[_meme_idx];
+                                            (void)wfe;
+                                            _meme_list_TypeError_append(&errs, wfe);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((strcmp(skind, "sort") == 0)) {
+        if (((stmt.child).present)) {
+            const char* tgt_name = _meme_opt_Node_unwrap(stmt.child).value;
+            (void)tgt_name;
+            meme_opt_String v_opt = lookup_symbol(_meme_list_VarSymbol_copy(symbols), tgt_name);
+            (void)v_opt;
+            if ((!(v_opt).present)) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot sort undeclared variable ", tgt_name) });
+            } else {
+                const char* tgt_t = _meme_opt_String_unwrap(v_opt);
+                (void)tgt_t;
+                if ((!_meme_starts_with(tgt_t, "List<"))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("sort requires a List variable, got ", tgt_t) });
+                } else {
+                    const char* el_t = element_type_of(tgt_t);
+                    (void)el_t;
+                    if (((((strcmp(el_t, "Int") != 0) && (strcmp(el_t, "Float") != 0)) && (strcmp(el_t, "String") != 0)) && (strcmp(el_t, "Bool") != 0))) {
+                        _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("sort requires List<Int|Float|String|Bool>, got ", tgt_t) });
+                    }
+                }
+            }
+        }
+    } else if ((strcmp(skind, "filter") == 0)) {
+        const char* tgt_name = stmt.value;
+        (void)tgt_name;
+        meme_opt_String v_opt = lookup_symbol(_meme_list_VarSymbol_copy(symbols), tgt_name);
+        (void)v_opt;
+        if ((!(v_opt).present)) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot filter undeclared variable ", tgt_name) });
+        } else {
+            const char* tgt_t = _meme_opt_String_unwrap(v_opt);
+            (void)tgt_t;
+            if ((!_meme_starts_with(tgt_t, "List<"))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("filter requires a List variable, got ", tgt_t) });
+            } else if (((stmt.child).present)) {
+                const char* el_t = element_type_of(tgt_t);
+                (void)el_t;
+                Node pred = _meme_opt_Node_unwrap(stmt.child);
+                (void)pred;
+                const char* item_var = find_filter_item_var(Node_copy(pred), _meme_list_VarSymbol_copy(symbols));
+                (void)item_var;
+                if ((_meme_str_len(item_var) == 0LL)) {
+                    item_var = "item";
+                }
+                if ((!is_valid_identifier(item_var))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("invalid filter item variable: ", item_var) });
+                }
+                meme_list_VarSymbol pred_syms = _meme_list_VarSymbol_copy(symbols);
+                (void)pred_syms;
+                _meme_list_VarSymbol_append(&pred_syms, (VarSymbol){ .name = item_var, .var_type = el_t, .depth = (current_depth + 1LL) });
+                InferResult pred_res = infer_expr(Node_copy(pred), _meme_list_VarSymbol_copy(pred_syms), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)pred_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(pred_res.errors);
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = _meme_col.data[_meme_idx];
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(pred_res.inferred_type, "Bool") != 0) && (strcmp(pred_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("filter predicate must evaluate to Bool, got ", pred_res.inferred_type) });
+                }
+            }
+        }
+    } else if ((strcmp(skind, "match") == 0)) {
+        const char* tgt_t = "unknown";
+        (void)tgt_t;
+        if (((stmt.child).present)) {
+            InferResult tgt_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)tgt_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(tgt_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            tgt_t = tgt_res.inferred_type;
+        }
+        if (((((strcmp(tgt_t, "Int") != 0) && (strcmp(tgt_t, "String") != 0)) && (strcmp(tgt_t, "Bool") != 0)) && (strcmp(tgt_t, "unknown") != 0))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("match expression must evaluate to Int, String, or Bool, got ", tgt_t) });
+        }
+        if ((((int64_t)(stmt.children).len) == 0LL)) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "match statement must contain at least one when or otherwise clause" });
+        }
+        meme_list_String seen_labels = _meme_list_String_new();
+        (void)seen_labels;
+        {
+            meme_list_Node _meme_col = _meme_list_Node_copy(stmt.children);
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                Node c = _meme_col.data[_meme_idx];
+                (void)c;
+                if ((strcmp(c.kind, "case") == 0)) {
+                    if ((strcmp(c.value, "when") == 0)) {
+                        if ((!(c.child).present)) {
+                            _meme_list_TypeError_append(&errs, (TypeError){ .line = c.line, .message = "match when clause missing case label" });
+                        } else {
+                            Node cval = _meme_opt_Node_unwrap(c.child);
+                            (void)cval;
+                            bool is_lit = false;
+                            (void)is_lit;
+                            const char* lbl_key = "";
+                            (void)lbl_key;
+                            if ((strcmp(cval.kind, "int") == 0)) {
+                                is_lit = true;
+                                lbl_key = _meme_str_concat("int:", cval.value);
+                            } else if (((((strcmp(cval.kind, "unary_op") == 0) && (strcmp(cval.value, "-") == 0)) && ((cval.child).present)) && (strcmp(_meme_opt_Node_unwrap(cval.child).kind, "int") == 0))) {
+                                is_lit = true;
+                                const char* d_val = _meme_opt_Node_unwrap(cval.child).value;
+                                (void)d_val;
+                                if ((strcmp(d_val, "0") == 0)) {
+                                    lbl_key = "int:0";
+                                } else {
+                                    lbl_key = _meme_str_concat("int:-", d_val);
+                                }
+                            } else if ((strcmp(cval.kind, "string") == 0)) {
+                                is_lit = true;
+                                lbl_key = _meme_str_concat("str:", cval.value);
+                            } else if (((strcmp(cval.kind, "identifier") == 0) && ((strcmp(cval.value, "true") == 0) || (strcmp(cval.value, "false") == 0)))) {
+                                is_lit = true;
+                                lbl_key = _meme_str_concat("bool:", cval.value);
+                            }
+                            if ((!is_lit)) {
+                                _meme_list_TypeError_append(&errs, (TypeError){ .line = c.line, .message = "match when case label must be a literal" });
+                            } else {
+                                InferResult l_res = infer_expr(Node_copy(cval), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                                (void)l_res;
+                                {
+                                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(l_res.errors);
+                                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                        TypeError e = _meme_col.data[_meme_idx];
+                                        (void)e;
+                                        _meme_list_TypeError_append(&errs, e);
+                                    }
+                                }
+                                if ((((strcmp(tgt_t, "unknown") != 0) && (strcmp(l_res.inferred_type, tgt_t) != 0)) && (strcmp(l_res.inferred_type, "unknown") != 0))) {
+                                    _meme_list_TypeError_append(&errs, (TypeError){ .line = c.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("match case label type ", l_res.inferred_type), " does not match expression type "), tgt_t) });
+                                }
+                                bool dup_lbl = false;
+                                (void)dup_lbl;
+                                {
+                                    meme_list_String _meme_col = _meme_list_String_copy(seen_labels);
+                                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                        const char* sl = _meme_col.data[_meme_idx];
+                                        (void)sl;
+                                        if ((strcmp(sl, lbl_key) == 0)) {
+                                            dup_lbl = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (dup_lbl) {
+                                    _meme_list_TypeError_append(&errs, (TypeError){ .line = c.line, .message = "duplicate match case label" });
+                                } else {
+                                    _meme_list_String_append(&seen_labels, lbl_key);
+                                }
+                            }
+                        }
+                    }
+                    meme_list_VarSymbol case_syms = _meme_list_VarSymbol_copy(symbols);
+                    (void)case_syms;
+                    {
+                        meme_list_Node _meme_col = _meme_list_Node_copy(c.children);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            Node cs = _meme_col.data[_meme_idx];
+                            (void)cs;
+                            CheckStmtResult sub_res = check_stmt(Node_copy(cs), _meme_list_VarSymbol_copy(case_syms), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions), (current_depth + 1LL), enclosing_ret, in_loop);
+                            (void)sub_res;
+                            case_syms = sub_res.new_symbols;
+                            {
+                                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sub_res.errors);
+                                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                    TypeError e = _meme_col.data[_meme_idx];
+                                    (void)e;
+                                    _meme_list_TypeError_append(&errs, e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if ((strcmp(skind, "delete-file") == 0)) {
         if (((stmt.child).present)) {
             InferResult df_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
@@ -8780,6 +11377,153 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
             }
             if (((strcmp(df_res.inferred_type, "String") != 0) && (strcmp(df_res.inferred_type, "unknown") != 0))) {
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("delete file requires String filepath, got ", df_res.inferred_type) });
+            }
+        }
+    } else if ((strcmp(skind, "append-file") == 0)) {
+        if ((((int64_t)(stmt.children).len) > 0LL)) {
+            InferResult fp_res = infer_expr(_meme_list_Node_get(stmt.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)fp_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(fp_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(fp_res.inferred_type, "String") != 0) && (strcmp(fp_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("append_file requires String filepath, got ", fp_res.inferred_type) });
+            }
+        }
+        if (((stmt.child).present)) {
+            InferResult c_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)c_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(c_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(c_res.inferred_type, "String") != 0) && (strcmp(c_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("append_file requires String content, got ", c_res.inferred_type) });
+            }
+        }
+    } else if ((((strcmp(skind, "copy-file") == 0) || (strcmp(skind, "move-file") == 0)) || (strcmp(skind, "rename-file") == 0))) {
+        if (((stmt.child).present)) {
+            InferResult s_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)s_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(s_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(s_res.inferred_type, "String") != 0) && (strcmp(s_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat(_meme_str_concat(skind, " requires String source path, got "), s_res.inferred_type) });
+            }
+        }
+        if ((((int64_t)(stmt.children).len) > 0LL)) {
+            InferResult d_res = infer_expr(_meme_list_Node_get(stmt.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)d_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(d_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(d_res.inferred_type, "String") != 0) && (strcmp(d_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat(_meme_str_concat(skind, " requires String destination path, got "), d_res.inferred_type) });
+            }
+        }
+    } else if ((strcmp(skind, "create-dir") == 0)) {
+        if (((stmt.child).present)) {
+            InferResult cd_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)cd_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(cd_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(cd_res.inferred_type, "String") != 0) && (strcmp(cd_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("create directory requires String path, got ", cd_res.inferred_type) });
+            }
+        }
+    } else if ((strcmp(skind, "change_dir") == 0)) {
+        if ((!(stmt.child).present)) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "change_dir missing path" });
+        } else {
+            InferResult cd_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)cd_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(cd_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(cd_res.inferred_type, "String") != 0) && (strcmp(cd_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("change_dir requires String path, got ", cd_res.inferred_type) });
+            }
+        }
+    } else if ((strcmp(skind, "set_env_var") == 0)) {
+        if (((!(stmt.child).present) || (((int64_t)(stmt.children).len) == 0LL))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "set_env_var missing operands" });
+        } else {
+            InferResult vn_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)vn_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(vn_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(vn_res.inferred_type, "String") != 0) && (strcmp(vn_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("set_env_var var_name must be String, got ", vn_res.inferred_type) });
+            }
+            InferResult vv_res = infer_expr(_meme_list_Node_get(stmt.children, 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)vv_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(vv_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(vv_res.inferred_type, "String") != 0) && (strcmp(vv_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("set_env_var value must be String, got ", vv_res.inferred_type) });
+            }
+        }
+    } else if ((strcmp(skind, "record") == 0)) {
+        if (((current_depth > 0LL) && is_builtin_record_name(stmt.value))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot redefine built-in record ", stmt.value) });
+        }
+    } else if ((strcmp(skind, "fail") == 0)) {
+        if (((stmt.child).present)) {
+            InferResult fl_res = infer_expr(_meme_opt_Node_unwrap(stmt.child), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)fl_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(fl_res.errors);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = _meme_col.data[_meme_idx];
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(fl_res.inferred_type, "String") != 0) && (strcmp(fl_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("fail with requires String message, got ", fl_res.inferred_type) });
             }
         }
     } else if ((strcmp(skind, "test") == 0)) {
@@ -9048,7 +11792,51 @@ static const char* resolve_module_path(const char* base_dir, const char* mod_nam
     return normalize_file_path(raw);
 }
 
-static ModuleExports load_module(const char* mod_name, const char* base_dir, meme_list_String call_stack, meme_list_String stack_names, int64_t use_line, meme_list_ModuleExports cache) {
+static bool is_symlink_segment(const char* seg) {
+    (void)seg;
+    if (((((_meme_str_len(seg) == 0LL) || (strcmp(seg, "/") == 0)) || (strcmp(seg, ".") == 0)) || (strcmp(seg, "..") == 0))) {
+        return false;
+    }
+    meme_opt_ProcessResult res = _meme_run_command(_meme_list_String_create(3LL, (const char*[]){ "test", "-L", seg }));
+    (void)res;
+    if (((res).present)) {
+        if ((_meme_opt_ProcessResult_unwrap(res).exit_code == 0LL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_symlink_path(const char* path) {
+    (void)path;
+    int64_t n = _meme_str_len(path);
+    (void)n;
+    if ((n == 0LL)) {
+        return false;
+    }
+    {
+        int64_t _start = 0LL;
+        int64_t _end = (n - 1LL);
+        for (int64_t i = _start; i <= _end; ++i) {
+            (void)i;
+            if ((((strcmp(_meme_char_at(path, i), "/") == 0) && (i > 0LL)) && (strcmp(_meme_char_at(path, (i - 1LL)), "/") != 0))) {
+                const char* seg = _meme_str_slice(path, 0LL, i);
+                (void)seg;
+                if (is_symlink_segment(seg)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if ((strcmp(_meme_char_at(path, (n - 1LL)), "/") != 0)) {
+        if (is_symlink_segment(path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static LoadModuleResult load_module(const char* mod_name, const char* base_dir, meme_list_String call_stack, meme_list_String stack_names, int64_t use_line, meme_list_ModuleExports cache) {
     (void)mod_name;
     (void)base_dir;
     (void)call_stack;
@@ -9061,19 +11849,27 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
     (void)empty_fns;
     meme_list_TypeError errs = _meme_list_TypeError_new();
     (void)errs;
+    if ((((int64_t)(call_stack).len) >= 64LL)) {
+        _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = "module import depth exceeded limit" });
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_name, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
+    }
     if ((!is_valid_module_name(mod_name))) {
         _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = _meme_str_concat("invalid or absolute module path: ", mod_name) });
-        return (ModuleExports){ .module_name = mod_name, .module_path = mod_name, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) };
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_name, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
     }
     const char* mod_path = resolve_module_path(base_dir, mod_name);
     (void)mod_path;
+    if (is_symlink_path(mod_path)) {
+        _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = _meme_str_concat("Refusing to import symlinked module: ", mod_name) });
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
+    }
     {
         meme_list_ModuleExports _meme_col = _meme_list_ModuleExports_copy(cache);
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
             ModuleExports cached = _meme_col.data[_meme_idx];
             (void)cached;
             if ((strcmp(cached.module_path, mod_path) == 0)) {
-                return cached;
+                return (LoadModuleResult){ .exports = ModuleExports_copy(cached), .cache = _meme_list_ModuleExports_copy(cache) };
             }
         }
     }
@@ -9105,13 +11901,13 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
         }
         cycle_str = _meme_str_concat(cycle_str, mod_name);
         _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = _meme_str_concat("Circular import detected: ", cycle_str) });
-        return (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) };
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
     }
     meme_opt_String content_opt = _meme_read_file_string_opt(mod_path);
     (void)content_opt;
     if ((!(content_opt).present)) {
         _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = _meme_str_concat("Module file not found: ", mod_path) });
-        return (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) };
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
     }
     const char* content = _meme_opt_String_unwrap(content_opt);
     (void)content;
@@ -9119,7 +11915,7 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
     (void)node_opt;
     if ((!(node_opt).present)) {
         _meme_list_TypeError_append(&errs, (TypeError){ .line = use_line, .message = _meme_str_concat("failed to parse module file: ", mod_path) });
-        return (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) };
+        return (LoadModuleResult){ .exports = (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(empty_recs), .functions = _meme_list_FnDef_copy(empty_fns), .errors = _meme_list_TypeError_copy(errs) }, .cache = _meme_list_ModuleExports_copy(cache) };
     }
     Node root = _meme_opt_Node_unwrap(node_opt);
     (void)root;
@@ -9155,10 +11951,11 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
         }
     }
     _meme_list_String_append(&next_names, mod_name);
-    VerifyResult v_res = check_file_ast_scoped(Node_copy(root), mod_path, _meme_list_String_copy(next_stack), _meme_list_String_copy(next_names), _meme_list_ModuleExports_copy(cache));
-    (void)v_res;
+    ScopedVerifyResult sv_res = check_file_ast_scoped(Node_copy(root), mod_path, _meme_list_String_copy(next_stack), _meme_list_String_copy(next_names), _meme_list_ModuleExports_copy(cache));
+    (void)sv_res;
+    cache = sv_res.cache;
     {
-        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(v_res.errors);
+        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(sv_res.res.errors);
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
             TypeError e = _meme_col.data[_meme_idx];
             (void)e;
@@ -9177,26 +11974,28 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
             if ((strcmp(stmt.kind, "record") == 0)) {
                 const char* rec_name = stmt.value;
                 (void)rec_name;
-                meme_list_FieldDef field_defs = _meme_list_FieldDef_new();
-                (void)field_defs;
-                {
-                    meme_list_Node _meme_col = _meme_list_Node_copy(stmt.children);
-                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
-                        Node f_node = _meme_col.data[_meme_idx];
-                        (void)f_node;
-                        if ((strcmp(f_node.kind, "field") == 0)) {
-                            const char* ftype = "unknown";
-                            (void)ftype;
-                            if (((f_node.child).present)) {
-                                Node type_node = _meme_opt_Node_unwrap(f_node.child);
-                                (void)type_node;
-                                ftype = type_node.value;
+                if ((!is_builtin_record_name(rec_name))) {
+                    meme_list_FieldDef field_defs = _meme_list_FieldDef_new();
+                    (void)field_defs;
+                    {
+                        meme_list_Node _meme_col = _meme_list_Node_copy(stmt.children);
+                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                            Node f_node = _meme_col.data[_meme_idx];
+                            (void)f_node;
+                            if ((strcmp(f_node.kind, "field") == 0)) {
+                                const char* ftype = "unknown";
+                                (void)ftype;
+                                if (((f_node.child).present)) {
+                                    Node type_node = _meme_opt_Node_unwrap(f_node.child);
+                                    (void)type_node;
+                                    ftype = type_node.value;
+                                }
+                                _meme_list_FieldDef_append(&field_defs, (FieldDef){ .name = f_node.value, .field_type = ftype });
                             }
-                            _meme_list_FieldDef_append(&field_defs, (FieldDef){ .name = f_node.value, .field_type = ftype });
                         }
                     }
+                    _meme_list_RecordDef_append(&mod_records, (RecordDef){ .name = rec_name, .fields = _meme_list_FieldDef_copy(field_defs) });
                 }
-                _meme_list_RecordDef_append(&mod_records, (RecordDef){ .name = rec_name, .fields = _meme_list_FieldDef_copy(field_defs) });
             } else if ((strcmp(stmt.kind, "function") == 0)) {
                 const char* fn_name = stmt.value;
                 (void)fn_name;
@@ -9242,16 +12041,16 @@ static ModuleExports load_module(const char* mod_name, const char* base_dir, mem
     ModuleExports result = (ModuleExports){ .module_name = mod_name, .module_path = mod_path, .records = _meme_list_RecordDef_copy(mod_records), .functions = _meme_list_FnDef_copy(mod_functions), .errors = _meme_list_TypeError_copy(errs) };
     (void)result;
     _meme_list_ModuleExports_append(&cache, result);
-    return result;
+    return (LoadModuleResult){ .exports = ModuleExports_copy(result), .cache = _meme_list_ModuleExports_copy(cache) };
 }
 
-static VerifyResult check_file_ast_scoped(Node root, const char* path, meme_list_String call_stack, meme_list_String stack_names, meme_list_ModuleExports cache) {
+static ScopedVerifyResult check_file_ast_scoped(Node root, const char* path, meme_list_String call_stack, meme_list_String stack_names, meme_list_ModuleExports cache) {
     (void)root;
     (void)path;
     (void)call_stack;
     (void)stack_names;
     (void)cache;
-    meme_list_RecordDef records = _meme_list_RecordDef_new();
+    meme_list_RecordDef records = builtin_record_defs();
     (void)records;
     meme_list_FnDef functions = _meme_list_FnDef_new();
     (void)functions;
@@ -9269,7 +12068,10 @@ static VerifyResult check_file_ast_scoped(Node root, const char* path, meme_list
             if ((strcmp(stmt.kind, "use") == 0)) {
                 const char* mod_name = stmt.value;
                 (void)mod_name;
-                ModuleExports mod_res = load_module(mod_name, base_dir, _meme_list_String_copy(call_stack), _meme_list_String_copy(stack_names), stmt.line, _meme_list_ModuleExports_copy(cache));
+                LoadModuleResult lm_res = load_module(mod_name, base_dir, _meme_list_String_copy(call_stack), _meme_list_String_copy(stack_names), stmt.line, _meme_list_ModuleExports_copy(cache));
+                (void)lm_res;
+                cache = lm_res.cache;
+                ModuleExports mod_res = lm_res.exports;
                 (void)mod_res;
                 {
                     meme_list_TypeError _meme_col = _meme_list_TypeError_copy(mod_res.errors);
@@ -9284,7 +12086,9 @@ static VerifyResult check_file_ast_scoped(Node root, const char* path, meme_list
                     for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
                         RecordDef r = _meme_col.data[_meme_idx];
                         (void)r;
-                        if (has_record(_meme_list_RecordDef_copy(records), r.name)) {
+                        if (is_builtin_record_name(r.name)) {
+                            _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot redefine built-in record ", r.name) });
+                        } else if (has_record(_meme_list_RecordDef_copy(records), r.name)) {
                             _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate record definition ", r.name) });
                         } else {
                             _meme_list_RecordDef_append(&records, r);
@@ -9306,58 +12110,62 @@ static VerifyResult check_file_ast_scoped(Node root, const char* path, meme_list
             } else if ((strcmp(stmt.kind, "record") == 0)) {
                 const char* rec_name = stmt.value;
                 (void)rec_name;
-                if ((!is_valid_identifier(rec_name))) {
-                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("invalid record identifier: ", rec_name) });
-                }
-                if (has_record(_meme_list_RecordDef_copy(records), rec_name)) {
-                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate record definition ", rec_name) });
+                if (is_builtin_record_name(rec_name)) {
+                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot redefine built-in record ", rec_name) });
                 } else {
-                    meme_list_FieldDef field_defs = _meme_list_FieldDef_new();
-                    (void)field_defs;
-                    {
-                        meme_list_Node _meme_col = _meme_list_Node_copy(stmt.children);
-                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
-                            Node f_node = _meme_col.data[_meme_idx];
-                            (void)f_node;
-                            if ((strcmp(f_node.kind, "field") == 0)) {
-                                const char* fname = f_node.value;
-                                (void)fname;
-                                if ((!is_valid_identifier(fname))) {
-                                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat("invalid field identifier: ", fname) });
-                                }
-                                bool has_dup = false;
-                                (void)has_dup;
-                                {
-                                    meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(field_defs);
-                                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
-                                        FieldDef fd = _meme_col.data[_meme_idx];
-                                        (void)fd;
-                                        if ((strcmp(fd.name, fname) == 0)) {
-                                            has_dup = true;
-                                            break;
+                    if ((!is_valid_identifier(rec_name))) {
+                        _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("invalid record identifier: ", rec_name) });
+                    }
+                    if (has_record(_meme_list_RecordDef_copy(records), rec_name)) {
+                        _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate record definition ", rec_name) });
+                    } else {
+                        meme_list_FieldDef field_defs = _meme_list_FieldDef_new();
+                        (void)field_defs;
+                        {
+                            meme_list_Node _meme_col = _meme_list_Node_copy(stmt.children);
+                            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                Node f_node = _meme_col.data[_meme_idx];
+                                (void)f_node;
+                                if ((strcmp(f_node.kind, "field") == 0)) {
+                                    const char* fname = f_node.value;
+                                    (void)fname;
+                                    if ((!is_valid_identifier(fname))) {
+                                        _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat("invalid field identifier: ", fname) });
+                                    }
+                                    bool has_dup = false;
+                                    (void)has_dup;
+                                    {
+                                        meme_list_FieldDef _meme_col = _meme_list_FieldDef_copy(field_defs);
+                                        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                            FieldDef fd = _meme_col.data[_meme_idx];
+                                            (void)fd;
+                                            if ((strcmp(fd.name, fname) == 0)) {
+                                                has_dup = true;
+                                                break;
+                                            }
                                         }
                                     }
+                                    if (has_dup) {
+                                        _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("duplicate field ", fname), " in record "), rec_name) });
+                                    }
+                                    const char* ftype = "unknown";
+                                    (void)ftype;
+                                    if (((f_node.child).present)) {
+                                        Node type_node = _meme_opt_Node_unwrap(f_node.child);
+                                        (void)type_node;
+                                        ftype = type_node.value;
+                                    }
+                                    if ((!is_valid_type(ftype, _meme_list_RecordDef_copy(records), rec_name))) {
+                                        _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("unknown field type ", ftype), " in record "), rec_name) });
+                                    }
+                                    _meme_list_FieldDef_append(&field_defs, (FieldDef){ .name = fname, .field_type = ftype });
+                                } else if ((strcmp(f_node.kind, "opaque") == 0)) {
+                                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat("unrecognized record field: ", f_node.value) });
                                 }
-                                if (has_dup) {
-                                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("duplicate field ", fname), " in record "), rec_name) });
-                                }
-                                const char* ftype = "unknown";
-                                (void)ftype;
-                                if (((f_node.child).present)) {
-                                    Node type_node = _meme_opt_Node_unwrap(f_node.child);
-                                    (void)type_node;
-                                    ftype = type_node.value;
-                                }
-                                if ((!is_valid_type(ftype, _meme_list_RecordDef_copy(records), rec_name))) {
-                                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("unknown field type ", ftype), " in record "), rec_name) });
-                                }
-                                _meme_list_FieldDef_append(&field_defs, (FieldDef){ .name = fname, .field_type = ftype });
-                            } else if ((strcmp(f_node.kind, "opaque") == 0)) {
-                                _meme_list_TypeError_append(&all_errors, (TypeError){ .line = f_node.line, .message = _meme_str_concat("unrecognized record field: ", f_node.value) });
                             }
                         }
+                        _meme_list_RecordDef_append(&records, (RecordDef){ .name = rec_name, .fields = _meme_list_FieldDef_copy(field_defs) });
                     }
-                    _meme_list_RecordDef_append(&records, (RecordDef){ .name = rec_name, .fields = _meme_list_FieldDef_copy(field_defs) });
                 }
             } else if ((strcmp(stmt.kind, "function") == 0)) {
                 const char* fn_name = stmt.value;
@@ -9462,7 +12270,42 @@ static VerifyResult check_file_ast_scoped(Node root, const char* path, meme_list
             }
         }
     }
-    return (VerifyResult){ .path = path, .statements_checked = checked_count, .errors = _meme_list_TypeError_copy(all_errors) };
+    return (ScopedVerifyResult){ .res = (VerifyResult){ .path = path, .statements_checked = checked_count, .errors = _meme_list_TypeError_copy(all_errors) }, .cache = _meme_list_ModuleExports_copy(cache) };
+}
+
+static bool list_has_str(meme_list_String items, const char* target) {
+    (void)items;
+    (void)target;
+    {
+        meme_list_String _meme_col = _meme_list_String_copy(items);
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            const char* it = _meme_col.data[_meme_idx];
+            (void)it;
+            if ((strcmp(it, target) == 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool has_dup_error(meme_list_TypeError errs, const char* prefix, const char* sym_name) {
+    (void)errs;
+    (void)prefix;
+    (void)sym_name;
+    const char* needle = _meme_str_concat(prefix, sym_name);
+    (void)needle;
+    {
+        meme_list_TypeError _meme_col = _meme_list_TypeError_copy(errs);
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            TypeError e = _meme_col.data[_meme_idx];
+            (void)e;
+            if ((strcmp(e.message, needle) == 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static VerifyResult check_file_ast(Node root, const char* path) {
@@ -9478,7 +12321,72 @@ static VerifyResult check_file_ast(Node root, const char* path) {
     _meme_list_String_append(&stack_names, root_stem);
     meme_list_ModuleExports cache = _meme_list_ModuleExports_new();
     (void)cache;
-    return check_file_ast_scoped(Node_copy(root), path, _meme_list_String_copy(call_stack), _meme_list_String_copy(stack_names), _meme_list_ModuleExports_copy(cache));
+    ScopedVerifyResult sv_res = check_file_ast_scoped(Node_copy(root), path, _meme_list_String_copy(call_stack), _meme_list_String_copy(stack_names), _meme_list_ModuleExports_copy(cache));
+    (void)sv_res;
+    meme_list_TypeError final_errs = sv_res.res.errors;
+    (void)final_errs;
+    meme_list_String seen_paths = _meme_list_String_new();
+    (void)seen_paths;
+    meme_list_String mod_recs = _meme_list_String_new();
+    (void)mod_recs;
+    meme_list_String mod_fns = _meme_list_String_new();
+    (void)mod_fns;
+    {
+        meme_list_ModuleExports _meme_col = _meme_list_ModuleExports_copy(sv_res.cache);
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            ModuleExports m = _meme_col.data[_meme_idx];
+            (void)m;
+            if (list_has_str(_meme_list_String_copy(seen_paths), m.module_path)) {
+                continue;
+            }
+            _meme_list_String_append(&seen_paths, m.module_path);
+            {
+                meme_list_RecordDef _meme_col = _meme_list_RecordDef_copy(m.records);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    RecordDef r = _meme_col.data[_meme_idx];
+                    (void)r;
+                    if (list_has_str(_meme_list_String_copy(mod_recs), r.name)) {
+                        if ((!has_dup_error(_meme_list_TypeError_copy(final_errs), "duplicate record definition ", r.name))) {
+                            _meme_list_TypeError_append(&final_errs, (TypeError){ .line = 1LL, .message = _meme_str_concat("duplicate record definition ", r.name) });
+                        }
+                    } else {
+                        _meme_list_String_append(&mod_recs, r.name);
+                    }
+                }
+            }
+            {
+                meme_list_FnDef _meme_col = _meme_list_FnDef_copy(m.functions);
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    FnDef f = _meme_col.data[_meme_idx];
+                    (void)f;
+                    if (list_has_str(_meme_list_String_copy(mod_fns), f.name)) {
+                        if ((!has_dup_error(_meme_list_TypeError_copy(final_errs), "duplicate function ", f.name))) {
+                            _meme_list_TypeError_append(&final_errs, (TypeError){ .line = 1LL, .message = _meme_str_concat("duplicate function ", f.name) });
+                        }
+                    } else {
+                        _meme_list_String_append(&mod_fns, f.name);
+                    }
+                }
+            }
+        }
+    }
+    {
+        meme_list_Node _meme_col = _meme_list_Node_copy(root.children);
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            Node stmt = _meme_col.data[_meme_idx];
+            (void)stmt;
+            if ((strcmp(stmt.kind, "record") == 0)) {
+                if ((((!is_builtin_record_name(stmt.value)) && list_has_str(_meme_list_String_copy(mod_recs), stmt.value)) && (!has_dup_error(_meme_list_TypeError_copy(final_errs), "duplicate record definition ", stmt.value)))) {
+                    _meme_list_TypeError_append(&final_errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate record definition ", stmt.value) });
+                }
+            } else if ((strcmp(stmt.kind, "function") == 0)) {
+                if ((list_has_str(_meme_list_String_copy(mod_fns), stmt.value) && (!has_dup_error(_meme_list_TypeError_copy(final_errs), "duplicate function ", stmt.value)))) {
+                    _meme_list_TypeError_append(&final_errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate function ", stmt.value) });
+                }
+            }
+        }
+    }
+    return (VerifyResult){ .path = sv_res.res.path, .statements_checked = sv_res.res.statements_checked, .errors = _meme_list_TypeError_copy(final_errs) };
 }
 
 static VerifyResult verify_source(const char* source, const char* path) {

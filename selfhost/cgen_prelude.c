@@ -31,6 +31,7 @@ static inline _MemeSB _meme_sb_new(void) {
     sb.cap = 64;
     sb.len = 0;
     sb.data = (char*)malloc(sb.cap);
+    if (!sb.data) { printf("Error: out of memory\n"); exit(1); }
     sb.data[0] = '\0';
     return sb;
 }
@@ -38,9 +39,20 @@ static inline _MemeSB _meme_sb_new(void) {
 static inline void _meme_sb_append(_MemeSB* sb, const char* s) {
     if (!s) return;
     size_t slen = strlen(s);
-    if (sb->len + slen + 1 > sb->cap) {
-        sb->cap = (sb->len + slen + 1) * 2;
-        sb->data = (char*)realloc(sb->data, sb->cap);
+    if (slen > SIZE_MAX - 1 || sb->len > SIZE_MAX - 1 - slen) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    size_t needed = sb->len + slen + 1;
+    if (needed > sb->cap) {
+        size_t ncap = (needed <= SIZE_MAX / 2) ? (needed * 2) : needed;
+        char* nb = (char*)realloc(sb->data, ncap);
+        if (!nb) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        sb->data = nb;
+        sb->cap = ncap;
     }
     memcpy(sb->data + sb->len, s, slen);
     sb->len += slen;
@@ -48,9 +60,21 @@ static inline void _meme_sb_append(_MemeSB* sb, const char* s) {
 }
 
 static inline void _meme_sb_append_char(_MemeSB* sb, char c) {
-    if (sb->len + 2 > sb->cap) {
-        sb->cap = (sb->cap + 2) * 2;
-        sb->data = (char*)realloc(sb->data, sb->cap);
+    if (sb->len > SIZE_MAX - 2) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
+    size_t needed = sb->len + 2;
+    if (needed > sb->cap) {
+        size_t ncap = (sb->cap <= SIZE_MAX / 2) ? (sb->cap * 2) : needed;
+        if (ncap < needed) ncap = needed;
+        char* nb = (char*)realloc(sb->data, ncap);
+        if (!nb) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        sb->data = nb;
+        sb->cap = ncap;
     }
     sb->data[sb->len++] = c;
     sb->data[sb->len] = '\0';
@@ -123,6 +147,7 @@ static inline const char* _meme_trim(const char* s) {
     while (b > a && isspace((unsigned char)s[b - 1])) b--;
     size_t len = b - a;
     char* res = (char*)malloc(len + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     memcpy(res, s + a, len);
     res[len] = '\0';
     return res;
@@ -439,6 +464,26 @@ static inline const char* _meme_sha256(const char* s) {
     return res;
 }
 
+static inline bool _meme_has_symlink_ancestor(const char* p) {
+    if (!p || p[0] == '\0') return false;
+    size_t plen = strlen(p);
+    char* buf = (char*)malloc(plen + 1);
+    if (!buf) { printf("Error: out of memory\n"); exit(1); }
+    memcpy(buf, p, plen + 1);
+    for (size_t i = 0; i < plen; i++) {
+        if (buf[i] == '/' && i > 0 && buf[i - 1] != '/') {
+            buf[i] = '\0';
+            struct stat lst;
+            if (lstat(buf, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                free(buf);
+                return true;
+            }
+            buf[i] = '/';
+        }
+    }
+    free(buf);
+    return false;
+}
 static inline const char* _meme_resolve_path(const char* path) {
     const char* p = _meme_trim(path);
     struct stat st;
@@ -447,8 +492,10 @@ static inline const char* _meme_resolve_path(const char* path) {
     if (sd) {
         const char* sds = _meme_trim(sd);
         if (strlen(sds) > 0) {
-            char* cand = (char*)malloc(strlen(sds) + strlen(p) + 2);
-            sprintf(cand, "%s/%s", sds, p);
+            size_t ccap = strlen(sds) + strlen(p) + 2;
+            char* cand = (char*)malloc(ccap);
+            if (!cand) { printf("Error: out of memory\n"); exit(1); }
+            snprintf(cand, ccap, "%s/%s", sds, p);
             if (stat(cand, &st) == 0) return cand;
         }
     }
@@ -460,70 +507,68 @@ static inline bool _meme_file_exists(const char* path) {
     if (stat(rp, &st) != 0) return false;
     return S_ISREG(st.st_mode);
 }
-static inline const char* _meme_read_file_string(const char* path) {
+static inline bool _meme_try_read_file_raw(const char* path, char** out, size_t* out_len) {
     const char* rp = _meme_resolve_path(path);
+    int fd = open(rp, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return false;
     struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
-    FILE* f = fopen(rp, "rb");
-    if (!f) {
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) {
-        fclose(f);
-        printf("Error reading file: %s\n", path);
-        exit(1);
-    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { close(fd); return false; }
+    FILE* f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     size_t sz = (size_t)st.st_size;
     char* buf = (char*)malloc(sz + 1);
-    if (!buf) {
-        fclose(f);
-        printf("Error reading file: %s\n", path);
+    if (!buf) { fclose(f); return false; }
+    size_t n = fread(buf, 1, sz, f);
+    int rerr = ferror(f);
+    fclose(f);
+    if (rerr) { free(buf); return false; }
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    *out = buf;
+    return true;
+}
+static inline bool _meme_try_read_file_string(const char* path, char** out) {
+    return _meme_try_read_file_raw(path, out, NULL);
+}
+static inline const char* _meme_read_file_string(const char* path) {
+    char* buf = NULL;
+    if (!_meme_try_read_file_string(path, &buf)) {
+        printf("Error reading file: %s\n", path ? path : "");
         exit(1);
     }
-    size_t n = fread(buf, 1, sz, f);
-    fclose(f);
-    buf[n] = '\0';
     return buf;
 }
-static unsigned long _meme_tmp_seq = 0;
 static inline void _meme_write_file(const char* path, const char* content) {
     const char* p = _meme_trim(path);
-    if (!p || p[0] == '\0') {
-        printf("Error writing file: %s\n", path);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     const char* slash = strrchr(p, '/');
     size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;
-    size_t p_len = strlen(p);
-    char* tmp_path = (char*)malloc(p_len + 64);
+    char* tmp_path = (char*)malloc(dir_len + 32);
     if (!tmp_path) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
-    int fd = -1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        _meme_tmp_seq++;
-        if (dir_len > 0) {
-            memcpy(tmp_path, p, dir_len);
-            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        } else {
-            snprintf(tmp_path, p_len + 64, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fd >= 0 || errno != EEXIST) break;
+    if (dir_len > 0) memcpy(tmp_path, p, dir_len);
+    memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0 && fchmod(fd, 0644) != 0) {
+        close(fd); unlink(tmp_path); fd = -1;
     }
     if (fd < 0) {
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (content) {
@@ -536,7 +581,7 @@ static inline void _meme_write_file(const char* path, const char* content) {
                 close(fd);
                 unlink(tmp_path);
                 free(tmp_path);
-                printf("Error writing file: %s\n", path);
+                printf("Error writing file: %s\n", path ? path : "");
                 exit(1);
             }
             off += (size_t)w;
@@ -545,39 +590,48 @@ static inline void _meme_write_file(const char* path, const char* content) {
     if (close(fd) != 0) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     if (rename(tmp_path, p) != 0) {
         unlink(tmp_path);
         free(tmp_path);
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     free(tmp_path);
 }
 static inline void _meme_append_file(const char* path, const char* content) {
     const char* p = _meme_trim(path);
-    if (!p || p[0] == '\0') {
-        printf("Error writing file: %s\n", path);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
-    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        printf("Error writing file: %s\n", path ? path : "");
+        exit(1);
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     if (content) {
         size_t len = strlen(content);
         size_t off = 0;
@@ -586,62 +640,65 @@ static inline void _meme_append_file(const char* path, const char* content) {
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
                 close(fd);
-                printf("Error writing file: %s\n", path);
+                printf("Error writing file: %s\n", path ? path : "");
                 exit(1);
             }
             off += (size_t)w;
         }
     }
     if (close(fd) != 0) {
-        printf("Error writing file: %s\n", path);
+        printf("Error writing file: %s\n", path ? path : "");
         exit(1);
     }
 }
 static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const char* err_verb, const char* orig_src) {
-    struct stat st;
-    if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
-        exit(1);
-    }
     const char* p = _meme_trim(dst);
-    if (!p || p[0] == '\0') {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+    size_t p_len = strlen(p);
+    if (!p || p[0] == '\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     struct stat lst;
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
-    FILE* fin = fopen(rsrc, "rb");
+    int fin_fd = open(rsrc, O_RDONLY | O_NONBLOCK);
+    if (fin_fd < 0) {
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
+        exit(1);
+    }
+    struct stat st;
+    if (fstat(fin_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fin_fd);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
+        exit(1);
+    }
+    int fl = fcntl(fin_fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fin_fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE* fin = fdopen(fin_fd, "rb");
     if (!fin) {
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        close(fin_fd);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     const char* slash = strrchr(p, '/');
     size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;
-    size_t p_len = strlen(p);
-    char* tmp_path = (char*)malloc(p_len + 64);
+    char* tmp_path = (char*)malloc(dir_len + 32);
     if (!tmp_path) {
         fclose(fin);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
-    int fd = -1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        _meme_tmp_seq++;
-        if (dir_len > 0) {
-            memcpy(tmp_path, p, dir_len);
-            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        } else {
-            snprintf(tmp_path, p_len + 64, ".meme_tmp_%ld_%lu", (long)getpid(), _meme_tmp_seq);
-        }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fd >= 0 || errno != EEXIST) break;
+    if (dir_len > 0) memcpy(tmp_path, p, dir_len);
+    memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0 && fchmod(fd, 0644) != 0) {
+        close(fd); unlink(tmp_path); fd = -1;
     }
     if (fd < 0) {
         free(tmp_path); fclose(fin);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     char buf[8192];
@@ -653,7 +710,7 @@ static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const 
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
                 fclose(fin); close(fd); unlink(tmp_path); free(tmp_path);
-                printf("Error %s file: %s\n", err_verb, orig_src);
+                printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
                 exit(1);
             }
             off += (size_t)w;
@@ -663,17 +720,17 @@ static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const 
     fclose(fin);
     if (rerr || close(fd) != 0) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     if (rename(tmp_path, p) != 0) {
         unlink(tmp_path); free(tmp_path);
-        printf("Error %s file: %s\n", err_verb, orig_src);
+        printf("Error %s file: %s\n", err_verb, orig_src ? orig_src : "");
         exit(1);
     }
     free(tmp_path);
@@ -683,37 +740,55 @@ static inline void _meme_copy_file(const char* src, const char* dst) {
 }
 static inline void _meme_move_file(const char* src, const char* dst) {
     const char* rsrc = _meme_trim(src);
+    if (!rsrc || rsrc[0] == '\0' || _meme_has_symlink_ancestor(rsrc)) {
+        printf("Error moving file: %s\n", src ? src : "");
+        exit(1);
+    }
     struct stat st;
     if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error moving file: %s\n", src);
+        printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
     const char* target = _meme_trim(dst);
+    size_t t_len = strlen(target);
     struct stat lst;
-    if (!target || target[0] == '\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
-        printf("Error moving file: %s\n", src);
+    if (!target || target[0] == '\0' || target[t_len - 1] == '/' || _meme_has_symlink_ancestor(target) || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
+        printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
     if (rename(rsrc, target) != 0) {
-        _meme_copy_file_raw(rsrc, dst, "moving", src);
-        unlink(rsrc);
+        if (errno != EXDEV) {
+            printf("Error moving file: %s\n", src ? src : "");
+            exit(1);
+        }
+        _meme_copy_file_raw(rsrc, target, "moving", src);
+        if (unlink(rsrc) != 0) {
+            printf("Error moving file: %s\n", src ? src : "");
+            exit(1);
+        }
     }
 }
 static inline void _meme_rename_file(const char* path, const char* new_name) {
     const char* p = _meme_trim(path);
+    if (!p || p[0] == '\0' || _meme_has_symlink_ancestor(p)) {
+        printf("Error renaming file: %s\n", path ? path : "");
+        exit(1);
+    }
     struct stat st;
     if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error renaming file: %s\n", path);
+        printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
     const char* nn = _meme_trim(new_name);
-    const char* last_slash_nn = strrchr(nn, '/');
-    if (last_slash_nn) nn = last_slash_nn + 1;
+    if (!nn || nn[0] == '\0' || strcmp(nn, ".") == 0 || strcmp(nn, "..") == 0 || strchr(nn, '/') != NULL || strchr(nn, '\\') != NULL) {
+        printf("Error renaming file: %s\n", path ? path : "");
+        exit(1);
+    }
     const char* last_slash_p = strrchr(p, '/');
     size_t nn_len = strlen(nn);
     size_t tcap = (last_slash_p ? (size_t)(last_slash_p - p) + 1 : 0) + nn_len + 1;
     char* target = (char*)malloc(tcap);
-    if (!target) { printf("Error renaming file: %s\n", path); exit(1); }
+    if (!target) { printf("Error renaming file: %s\n", path ? path : ""); exit(1); }
     if (last_slash_p) {
         size_t dir_len = (size_t)(last_slash_p - p);
         memcpy(target, p, dir_len);
@@ -725,24 +800,38 @@ static inline void _meme_rename_file(const char* path, const char* new_name) {
     struct stat lst;
     if (target[0] == '\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {
         free(target);
-        printf("Error renaming file: %s\n", path);
+        printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
     if (rename(p, target) != 0) {
+        if (errno != EXDEV) {
+            free(target);
+            printf("Error renaming file: %s\n", path ? path : "");
+            exit(1);
+        }
         _meme_copy_file_raw(p, target, "renaming", path);
-        unlink(p);
+        if (unlink(p) != 0) {
+            free(target);
+            printf("Error renaming file: %s\n", path ? path : "");
+            exit(1);
+        }
     }
     free(target);
 }
 static inline void _meme_delete_file(const char* path) {
     const char* p = _meme_trim(path);
-    struct stat st;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
-        printf("Error deleting file: %s\n", path);
+    size_t p_len = p ? strlen(p) : 0;
+    if (!p || p_len == 0 || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {
+        printf("Error deleting file: %s\n", path ? path : "");
+        exit(1);
+    }
+    struct stat lst;
+    if (lstat(p, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+        printf("Error deleting file: %s\n", path ? path : "");
         exit(1);
     }
     if (unlink(p) != 0) {
-        printf("Error deleting file: %s\n", path);
+        printf("Error deleting file: %s\n", path ? path : "");
         exit(1);
     }
 }
@@ -750,23 +839,34 @@ static inline void _meme_create_directory(const char* path) {
     const char* p = _meme_trim(path);
     size_t plen = strlen(p);
     if (plen == 0) return;
+    if (_meme_has_symlink_ancestor(p)) {
+        printf("Error creating directory: %s\n", path ? path : "");
+        exit(1);
+    }
     char* tmp = (char*)malloc(plen + 1);
-    if (!tmp) { printf("Error creating directory: %s\n", path); exit(1); }
+    if (!tmp) { printf("Error creating directory: %s\n", path ? path : ""); exit(1); }
     memcpy(tmp, p, plen + 1);
     size_t len = plen;
-    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    while (len > 1 && tmp[len - 1] == '/') { tmp[--len] = '\0'; }
     for (char* s = tmp + 1; *s; s++) {
-        if (*s == '/') {
+        if (*s == '/' && s > tmp && s[-1] != '/') {
             *s = '\0';
-            mkdir(tmp, 0777);
+            if (mkdir(tmp, 0755) != 0) {
+                struct stat lst;
+                if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+                    free(tmp);
+                    printf("Error creating directory: %s\n", path ? path : "");
+                    exit(1);
+                }
+            }
             *s = '/';
         }
     }
-    if (mkdir(tmp, 0777) != 0 && errno != EEXIST) {
-        struct stat st;
-        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (mkdir(tmp, 0755) != 0) {
+        struct stat lst;
+        if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
             free(tmp);
-            printf("Error creating directory: %s\n", path);
+            printf("Error creating directory: %s\n", path ? path : "");
             exit(1);
         }
     }
@@ -782,30 +882,6 @@ static inline int _meme_strcasecmp(const char* s1, const char* s2) {
         s1++; s2++;
     }
     return tolower((unsigned char)*s1) - tolower((unsigned char)*s2);
-}
-static inline char* _meme_read_line(const char* prompt) {
-    const char* q = getenv("MEME_QUIET_PROMPTS");
-    bool quiet = false;
-    if (q) {
-        if (strcmp(q, "1") == 0 || _meme_strcasecmp(q, "true") == 0 || _meme_strcasecmp(q, "yes") == 0) quiet = true;
-    }
-    if (prompt && prompt[0] != '\0' && !quiet) {
-        printf("%s", prompt);
-        fflush(stdout);
-    }
-    char buf[4096];
-    if (!fgets(buf, sizeof(buf), stdin)) {
-        char* empty = (char*)malloc(1);
-        empty[0] = '\0';
-        return empty;
-    }
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
-        buf[--len] = '\0';
-    }
-    char* res = (char*)malloc(len + 1);
-    memcpy(res, buf, len + 1);
-    return res;
 }
 static inline int64_t _meme_parse_int(const char* s) {
     if (!s) {
@@ -911,19 +987,32 @@ static inline void _meme_append_utf8(_MemeSB* sb, unsigned int cp) {
         _meme_sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));
     }
 }
-static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {
-        char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path); _meme_json_fail(buf);
+static inline void _meme_push_json_tok(_MemeJsonTok** toks, size_t* count, size_t* cap, _MemeJsonKind kind, char* s, bool b) {
+    if (*count >= *cap) {
+        if (*cap > SIZE_MAX / 2 / sizeof(_MemeJsonTok)) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        size_t ncap = (*cap) * 2;
+        _MemeJsonTok* nt = (_MemeJsonTok*)realloc(*toks, sizeof(_MemeJsonTok) * ncap);
+        if (!nt) {
+            printf("Error: out of memory\n");
+            exit(1);
+        }
+        *toks = nt;
+        *cap = ncap;
     }
-    FILE* f = fopen(rp, "rb");
-    if (!f) { char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path); _meme_json_fail(buf); }
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); _meme_json_fail("file too large"); }
-    size_t sz = (size_t)st.st_size;
-    char* raw = (char*)malloc(sz + 1);
-    if (!raw) { fclose(f); _meme_json_fail("out of memory"); }
-    size_t n = fread(raw, 1, sz, f); fclose(f); raw[n] = '\0';
+    (*toks)[*count].kind = kind;
+    (*toks)[*count].s = s;
+    (*toks)[*count].b = b;
+    (*count)++;
+}
+static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {
+    char* raw = NULL;
+    size_t n = 0;
+    if (!_meme_try_read_file_raw(path, &raw, &n)) {
+        char buf[256]; snprintf(buf, sizeof(buf), "cannot open %s", path ? path : ""); _meme_json_fail(buf);
+    }
     size_t i = 0;
     while (i < n && isspace((unsigned char)raw[i])) i++;
     if (i >= n || raw[i] != '[') _meme_json_fail("expected JSON array");
@@ -932,11 +1021,12 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
     size_t cap = 16;
     size_t count = 0;
     _MemeJsonTok* toks = (_MemeJsonTok*)malloc(sizeof(_MemeJsonTok) * cap);
-    if (!toks) _meme_json_fail("out of memory");
+    if (!toks) { printf("Error: out of memory\n"); exit(1); }
     if (i < n && raw[i] == ']') {
         i++;
         while (i < n && isspace((unsigned char)raw[i])) i++;
         if (i != n) _meme_json_fail("trailing data after JSON array");
+        free(raw);
         *out_tokens = toks;
         return 0;
     }
@@ -960,7 +1050,7 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
                         case 'r': _meme_sb_append_char(&sb, '\r'); break;
                         case 't': _meme_sb_append_char(&sb, '\t'); break;
                         case 'u': {
-                            if (i + 4 >= n) _meme_json_fail("invalid unicode escape");
+                            if (n - i <= 4) _meme_json_fail("invalid unicode escape");
                             char hex[5] = { raw[i+1], raw[i+2], raw[i+3], raw[i+4], '\0' };
                             char* hend = NULL;
                             unsigned long cp = strtoul(hex, &hend, 16);
@@ -978,8 +1068,7 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
             }
             if (i >= n || raw[i] != '"') _meme_json_fail("unterminated string literal");
             i++;
-            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail("out of memory"); toks = tmp_t; }
-            toks[count].kind = _MEME_JSON_STR; toks[count].s = sb.data; toks[count].b = false; count++;
+            _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_STR, sb.data, false);
         } else {
             size_t start = i;
             while (i < n && !isspace((unsigned char)raw[i]) && raw[i] != ',' && raw[i] != ']') {
@@ -990,19 +1079,19 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
             }
             if (i == start) _meme_json_fail("expected element");
             size_t tlen = i - start;
+            if (tlen > SIZE_MAX - 1) { printf("Error: out of memory\n"); exit(1); }
             char* tok = (char*)malloc(tlen + 1);
-            if (!tok) _meme_json_fail("out of memory");
+            if (!tok) { printf("Error: out of memory\n"); exit(1); }
             memcpy(tok, raw + start, tlen);
             tok[tlen] = '\0';
-            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail("out of memory"); toks = tmp_t; }
             if (strcmp(tok, "true") == 0) {
-                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = true; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, true);
             } else if (strcmp(tok, "false") == 0) {
-                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = false; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, false);
             } else if (strcmp(tok, "null") == 0) {
                 _meme_json_fail("JSON null is not allowed");
             } else {
-                toks[count].kind = _MEME_JSON_NUM; toks[count].s = tok; toks[count].b = false; count++;
+                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_NUM, tok, false);
             }
         }
         while (i < n && isspace((unsigned char)raw[i])) i++;
@@ -1012,6 +1101,7 @@ static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** ou
     }
     while (i < n && isspace((unsigned char)raw[i])) i++;
     if (i != n) _meme_json_fail("trailing data after JSON array");
+    free(raw);
     *out_tokens = toks;
     return count;
 }
@@ -1021,33 +1111,43 @@ typedef struct {
     int64_t* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Int;
 // List<Float>
 typedef struct {
     double* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Float;
 // List<String>
 typedef struct {
     const char** data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_String;
 // List<Bool>
 typedef struct {
     bool* data;
     int64_t len;
     int64_t cap;
+    int64_t* rc;
 } meme_list_Bool;
 // Optional<String>
 typedef struct {
     bool present;
     const char* value;
 } meme_opt_String;
+// Optional<List<String>>
+typedef struct {
+    bool present;
+    meme_list_String value;
+} meme_opt_List_String;
 static inline meme_list_Int _meme_list_Int_new(void);
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items);
 static inline meme_list_Int _meme_list_Int_copy(meme_list_Int l);
+static inline void _meme_list_Int_detach(meme_list_Int* l);
 static inline void _meme_list_Int_append(meme_list_Int* l, int64_t val);
 static inline void _meme_list_Int_insert(meme_list_Int* l, int64_t idx, int64_t val);
 static inline int64_t _meme_list_Int_get(meme_list_Int l, int64_t idx);
@@ -1061,6 +1161,7 @@ static inline void _meme_list_Int_sort(meme_list_Int* l, bool desc);
 static inline meme_list_Float _meme_list_Float_new(void);
 static inline meme_list_Float _meme_list_Float_create(int64_t count, double const* items);
 static inline meme_list_Float _meme_list_Float_copy(meme_list_Float l);
+static inline void _meme_list_Float_detach(meme_list_Float* l);
 static inline void _meme_list_Float_append(meme_list_Float* l, double val);
 static inline void _meme_list_Float_insert(meme_list_Float* l, int64_t idx, double val);
 static inline double _meme_list_Float_get(meme_list_Float l, int64_t idx);
@@ -1074,6 +1175,7 @@ static inline void _meme_list_Float_sort(meme_list_Float* l, bool desc);
 static inline meme_list_String _meme_list_String_new(void);
 static inline meme_list_String _meme_list_String_create(int64_t count, const char* const* items);
 static inline meme_list_String _meme_list_String_copy(meme_list_String l);
+static inline void _meme_list_String_detach(meme_list_String* l);
 static inline void _meme_list_String_append(meme_list_String* l, const char* val);
 static inline void _meme_list_String_insert(meme_list_String* l, int64_t idx, const char* val);
 static inline const char* _meme_list_String_get(meme_list_String l, int64_t idx);
@@ -1087,6 +1189,7 @@ static inline void _meme_list_String_sort(meme_list_String* l, bool desc);
 static inline meme_list_Bool _meme_list_Bool_new(void);
 static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* items);
 static inline meme_list_Bool _meme_list_Bool_copy(meme_list_Bool l);
+static inline void _meme_list_Bool_detach(meme_list_Bool* l);
 static inline void _meme_list_Bool_append(meme_list_Bool* l, bool val);
 static inline void _meme_list_Bool_insert(meme_list_Bool* l, int64_t idx, bool val);
 static inline bool _meme_list_Bool_get(meme_list_Bool l, int64_t idx);
@@ -1102,6 +1205,11 @@ static inline const char* _meme_opt_String_unwrap(meme_opt_String opt);
 static inline meme_opt_String _meme_opt_String_copy(meme_opt_String opt);
 static inline const char* _meme_fmt_opt_String(meme_opt_String opt);
 static inline bool _meme_opt_String_eq(meme_opt_String a, meme_opt_String b);
+static inline meme_opt_List_String _meme_opt_List_String_some(meme_list_String val);
+static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String opt);
+static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_String opt);
+static inline const char* _meme_fmt_opt_List_String(meme_opt_List_String opt);
+static inline bool _meme_opt_List_String_eq(meme_opt_List_String a, meme_opt_List_String b);
 static inline meme_list_Int _meme_read_json_list_int(const char* path) {
     _MemeJsonTok* toks = NULL;
     size_t n = _meme_parse_json_tokens(path, &toks);
@@ -1210,12 +1318,12 @@ static inline meme_list_String _meme_list_files(const char* path) {
     const char* rpath = _meme_resolve_path(path);
     struct stat st;
     if (stat(rpath, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        printf("Error listing directory: %s\n", path);
+        printf("Error listing directory: %s\n", path ? path : "");
         exit(1);
     }
     DIR* d = opendir(rpath);
     if (!d) {
-        printf("Error listing directory: %s\n", path);
+        printf("Error listing directory: %s\n", path ? path : "");
         exit(1);
     }
     meme_list_String res = _meme_list_String_new();
@@ -1224,6 +1332,7 @@ static inline meme_list_String _meme_list_files(const char* path) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         size_t elen = strlen(ent->d_name);
         char* item = (char*)malloc(elen + 1);
+        if (!item) { closedir(d); printf("Error: out of memory\n"); exit(1); }
         memcpy(item, ent->d_name, elen + 1);
         _meme_list_String_append(&res, item);
     }
@@ -1234,30 +1343,15 @@ static inline meme_list_String _meme_list_files(const char* path) {
     return res;
 }
 static inline meme_opt_String _meme_read_file_string_opt(const char* path) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return (meme_opt_String){0};
-    FILE* f = fopen(rp, "rb");
-    if (!f) return (meme_opt_String){0};
-    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); return (meme_opt_String){0}; }
-    size_t sz = (size_t)st.st_size;
-    char* buf = (char*)malloc(sz + 1);
-    if (!buf) { fclose(f); return (meme_opt_String){0}; }
-    size_t n = fread(buf, 1, sz, f);
-    fclose(f);
-    buf[n] = '\0';
+    char* buf = NULL;
+    if (!_meme_try_read_file_string(path, &buf)) return (meme_opt_String){0};
     return (meme_opt_String){ .present = true, .value = buf };
 }
-static inline meme_list_String _meme_read_file_lines(const char* path) {
-    const char* raw = _meme_read_file_string(path);
+static inline meme_list_String _meme_split_lines(const char* raw) {
     meme_list_String res = _meme_list_String_new();
-    if (!raw || strlen(raw) == 0) {
-        return res;
-    }
+    if (!raw || raw[0] == '\0') return res;
     size_t len = strlen(raw);
-    if (len > 0 && raw[len - 1] == '\n') {
-        len--;
-    }
+    if (len > 0 && raw[len - 1] == '\n') len--;
     const char* p = raw;
     const char* end = raw + len;
     while (p <= end) {
@@ -1273,10 +1367,30 @@ static inline meme_list_String _meme_read_file_lines(const char* path) {
     }
     return res;
 }
+static inline meme_list_String _meme_read_file_lines(const char* path) {
+    return _meme_split_lines(_meme_read_file_string(path));
+}
+static inline meme_opt_List_String _meme_read_file_lines_opt(const char* path) {
+    meme_opt_String o = _meme_read_file_string_opt(path);
+    if (!o.present) return (meme_opt_List_String){0};
+    return (meme_opt_List_String){ .present = true, .value = _meme_split_lines(o.value) };
+}
+static inline meme_opt_String _meme_env_var(const char* name) {
+    if (!name) return (meme_opt_String){0};
+    const char* val = getenv(name);
+    if (val != NULL) {
+        size_t vn = strlen(val);
+        char* copy = (char*)malloc(vn + 1);
+        if (!copy) { printf("Error: out of memory\n"); exit(1); }
+        memcpy(copy, val, vn + 1);
+        return (meme_opt_String){ .present = true, .value = copy };
+    }
+    return (meme_opt_String){0};
+}
 
 static inline meme_list_Int _meme_list_Int_new(void) {
     meme_list_Int l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items) {
@@ -1284,30 +1398,69 @@ static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* 
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (int64_t*)malloc(sizeof(int64_t) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(int64_t) * count); }
     return l;
 }
 static inline meme_list_Int _meme_list_Int_copy(meme_list_Int l) {
-    meme_list_Int res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (int64_t*)malloc(sizeof(int64_t) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(int64_t) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Int_detach(meme_list_Int* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        int64_t* nd = (int64_t*)malloc(sizeof(int64_t) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(int64_t) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Int_append(meme_list_Int* l, int64_t val) {
+    _meme_list_Int_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (int64_t*)realloc(l->data, sizeof(int64_t) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+        int64_t* nd = (int64_t*)realloc(l->data, sizeof(int64_t) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Int_insert(meme_list_Int* l, int64_t idx, int64_t val) {
+    _meme_list_Int_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (int64_t*)realloc(l->data, sizeof(int64_t) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+        int64_t* nd = (int64_t*)realloc(l->data, sizeof(int64_t) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1325,6 +1478,7 @@ static inline void _meme_list_Int_set(meme_list_Int* l, int64_t idx, int64_t val
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Int_remove(meme_list_Int* l, int64_t idx) {
@@ -1332,6 +1486,7 @@ static inline void _meme_list_Int_remove(meme_list_Int* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1340,6 +1495,7 @@ static inline void _meme_list_Int_remove_last(meme_list_Int* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Int_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Int(meme_list_Int l) {
@@ -1376,13 +1532,16 @@ static void _meme_merge_sort_Int(int64_t* arr, int64_t* temp, int64_t left, int6
 }
 static inline void _meme_list_Int_sort(meme_list_Int* l, bool desc) {
     if (l->len <= 1) return;
-    int64_t* temp = (int64_t*)malloc(sizeof(int64_t) * l->len);
+    _meme_list_Int_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+    int64_t* temp = (int64_t*)malloc(sizeof(int64_t) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Int(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_Float _meme_list_Float_new(void) {
     meme_list_Float l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Float _meme_list_Float_create(int64_t count, double const* items) {
@@ -1390,30 +1549,69 @@ static inline meme_list_Float _meme_list_Float_create(int64_t count, double cons
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (double*)malloc(sizeof(double) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(double) * count); }
     return l;
 }
 static inline meme_list_Float _meme_list_Float_copy(meme_list_Float l) {
-    meme_list_Float res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (double*)malloc(sizeof(double) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(double) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Float_detach(meme_list_Float* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        double* nd = (double*)malloc(sizeof(double) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(double) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Float_append(meme_list_Float* l, double val) {
+    _meme_list_Float_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (double*)realloc(l->data, sizeof(double) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+        double* nd = (double*)realloc(l->data, sizeof(double) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Float_insert(meme_list_Float* l, int64_t idx, double val) {
+    _meme_list_Float_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (double*)realloc(l->data, sizeof(double) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+        double* nd = (double*)realloc(l->data, sizeof(double) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1431,6 +1629,7 @@ static inline void _meme_list_Float_set(meme_list_Float* l, int64_t idx, double 
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Float_remove(meme_list_Float* l, int64_t idx) {
@@ -1438,6 +1637,7 @@ static inline void _meme_list_Float_remove(meme_list_Float* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1446,6 +1646,7 @@ static inline void _meme_list_Float_remove_last(meme_list_Float* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Float_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Float(meme_list_Float l) {
@@ -1482,13 +1683,16 @@ static void _meme_merge_sort_Float(double* arr, double* temp, int64_t left, int6
 }
 static inline void _meme_list_Float_sort(meme_list_Float* l, bool desc) {
     if (l->len <= 1) return;
-    double* temp = (double*)malloc(sizeof(double) * l->len);
+    _meme_list_Float_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+    double* temp = (double*)malloc(sizeof(double) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Float(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_String _meme_list_String_new(void) {
     meme_list_String l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_String _meme_list_String_create(int64_t count, const char* const* items) {
@@ -1496,30 +1700,69 @@ static inline meme_list_String _meme_list_String_create(int64_t count, const cha
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (const char**)malloc(sizeof(const char*) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(const char*) * count); }
     return l;
 }
 static inline meme_list_String _meme_list_String_copy(meme_list_String l) {
-    meme_list_String res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (const char**)malloc(sizeof(const char*) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(const char*) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_String_detach(meme_list_String* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        const char** nd = (const char**)malloc(sizeof(const char*) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(const char*) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_String_append(meme_list_String* l, const char* val) {
+    _meme_list_String_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (const char**)realloc(l->data, sizeof(const char*) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)realloc(l->data, sizeof(const char*) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_String_insert(meme_list_String* l, int64_t idx, const char* val) {
+    _meme_list_String_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (const char**)realloc(l->data, sizeof(const char*) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)realloc(l->data, sizeof(const char*) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1537,6 +1780,7 @@ static inline void _meme_list_String_set(meme_list_String* l, int64_t idx, const
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_String_remove(meme_list_String* l, int64_t idx) {
@@ -1544,6 +1788,7 @@ static inline void _meme_list_String_remove(meme_list_String* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1552,6 +1797,7 @@ static inline void _meme_list_String_remove_last(meme_list_String* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_String_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_String(meme_list_String l) {
@@ -1588,13 +1834,16 @@ static void _meme_merge_sort_String(const char** arr, const char** temp, int64_t
 }
 static inline void _meme_list_String_sort(meme_list_String* l, bool desc) {
     if (l->len <= 1) return;
-    const char** temp = (const char**)malloc(sizeof(const char*) * l->len);
+    _meme_list_String_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+    const char** temp = (const char**)malloc(sizeof(const char*) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_String(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
 static inline meme_list_Bool _meme_list_Bool_new(void) {
     meme_list_Bool l;
-    l.data = NULL; l.len = 0; l.cap = 0;
+    l.data = NULL; l.len = 0; l.cap = 0; l.rc = NULL;
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* items) {
@@ -1602,30 +1851,69 @@ static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* i
     l.len = count;
     l.cap = count > 0 ? count : 4;
     l.data = (bool*)malloc(sizeof(bool) * l.cap);
+    l.rc = (int64_t*)malloc(sizeof(int64_t));
+    if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
+    *l.rc = 1;
     if (count > 0 && items) { memcpy(l.data, items, sizeof(bool) * count); }
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_copy(meme_list_Bool l) {
-    meme_list_Bool res;
-    res.len = l.len;
-    res.cap = l.len > 0 ? l.len : 4;
-    res.data = (bool*)malloc(sizeof(bool) * res.cap);
-    if (l.len > 0 && l.data) { memcpy(res.data, l.data, sizeof(bool) * l.len); }
-    return res;
+    if (l.rc) { (*l.rc)++; }
+    return l;
+}
+static inline void _meme_list_Bool_detach(meme_list_Bool* l) {
+    if (l->rc && *l->rc > 1) {
+        (*l->rc)--;
+        int64_t new_cap = l->len > 0 ? l->len : 4;
+        bool* nd = (bool*)malloc(sizeof(bool) * new_cap);
+        int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
+        if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
+        *nrc = 1;
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(bool) * l->len); }
+        l->data = nd;
+        l->cap = new_cap;
+        l->rc = nrc;
+    } else if (!l->rc && l->data) {
+        l->rc = (int64_t*)malloc(sizeof(int64_t));
+        if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+        *l->rc = 1;
+    }
 }
 static inline void _meme_list_Bool_append(meme_list_Bool* l, bool val) {
+    _meme_list_Bool_detach(l);
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (bool*)realloc(l->data, sizeof(bool) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+        bool* nd = (bool*)realloc(l->data, sizeof(bool) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     l->data[l->len++] = val;
 }
 static inline void _meme_list_Bool_insert(meme_list_Bool* l, int64_t idx, bool val) {
+    _meme_list_Bool_detach(l);
     if (idx < 0) idx = 0;
     if (idx > l->len) idx = l->len;
     if (l->len >= l->cap) {
-        l->cap = l->cap == 0 ? 4 : l->cap * 2;
-        l->data = (bool*)realloc(l->data, sizeof(bool) * l->cap);
+        if (l->cap > INT64_MAX / 2) { printf("Error: out of memory\n"); exit(1); }
+        int64_t ncap = l->cap == 0 ? 4 : l->cap * 2;
+        if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+        bool* nd = (bool*)realloc(l->data, sizeof(bool) * (size_t)ncap);
+        if (!nd) { printf("Error: out of memory\n"); exit(1); }
+        l->data = nd;
+        l->cap = ncap;
+        if (!l->rc) {
+            l->rc = (int64_t*)malloc(sizeof(int64_t));
+            if (!l->rc) { printf("Error: out of memory\n"); exit(1); }
+            *l->rc = 1;
+        }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
     l->data[idx] = val;
@@ -1643,6 +1931,7 @@ static inline void _meme_list_Bool_set(meme_list_Bool* l, int64_t idx, bool val)
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     l->data[idx] = val;
 }
 static inline void _meme_list_Bool_remove(meme_list_Bool* l, int64_t idx) {
@@ -1650,6 +1939,7 @@ static inline void _meme_list_Bool_remove(meme_list_Bool* l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     for (int64_t i = idx; i < l->len - 1; ++i) l->data[i] = l->data[i + 1];
     l->len--;
 }
@@ -1658,6 +1948,7 @@ static inline void _meme_list_Bool_remove_last(meme_list_Bool* l) {
         printf("Error: list index out of range\n");
         exit(1);
     }
+    _meme_list_Bool_detach(l);
     l->len--;
 }
 static inline const char* _meme_fmt_list_Bool(meme_list_Bool l) {
@@ -1694,7 +1985,10 @@ static void _meme_merge_sort_Bool(bool* arr, bool* temp, int64_t left, int64_t r
 }
 static inline void _meme_list_Bool_sort(meme_list_Bool* l, bool desc) {
     if (l->len <= 1) return;
-    bool* temp = (bool*)malloc(sizeof(bool) * l->len);
+    _meme_list_Bool_detach(l);
+    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+    bool* temp = (bool*)malloc(sizeof(bool) * (size_t)l->len);
+    if (!temp) { printf("Error: out of memory\n"); exit(1); }
     _meme_merge_sort_Bool(l->data, temp, 0, l->len - 1, desc);
     free(temp);
 }
@@ -1725,6 +2019,34 @@ static inline bool _meme_opt_String_eq(meme_opt_String a, meme_opt_String b) {
     if (a.present != b.present) return false;
     if (!a.present) return true;
     return (strcmp(a.value ? a.value : "", b.value ? b.value : "") == 0);
+}
+static inline meme_opt_List_String _meme_opt_List_String_some(meme_list_String val) {
+    meme_opt_List_String o;
+    o.present = true; o.value = val;
+    return o;
+}
+static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String opt) {
+    if (!opt.present) {
+        printf("Unwrap failed: Optional value is nothing\n");
+        exit(1);
+    }
+    return opt.value;
+}
+static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_String opt) {
+    if (!opt.present) return opt;
+    meme_opt_List_String res;
+    res.present = true;
+    res.value = _meme_list_String_copy(opt.value);
+    return res;
+}
+static inline const char* _meme_fmt_opt_List_String(meme_opt_List_String opt) {
+    if (opt.present) return _meme_fmt_list_String(opt.value);
+    return "None";
+}
+static inline bool _meme_opt_List_String_eq(meme_opt_List_String a, meme_opt_List_String b) {
+    if (a.present != b.present) return false;
+    if (!a.present) return true;
+    return _meme_list_String_eq(a.value, b.value);
 }
 typedef enum { _MEME_J_NULL, _MEME_J_BOOL, _MEME_J_NUM, _MEME_J_STR, _MEME_J_ARR, _MEME_J_OBJ } _MemeJK;
 typedef struct _MemeJV _MemeJV;
@@ -1947,25 +2269,14 @@ static const _MemeJV* _meme_jv_find_field(const _MemeJV* obj, const char* key) {
 }
 
 static _MemeJV* _meme_read_json_file(const char* path) {
-    const char* rp = _meme_resolve_path(path);
-    struct stat st;
-    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
-    FILE* fp = fopen(rp, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
-    if (sz < 0 || sz == LONG_MAX || (uint64_t)sz >= (uint64_t)SIZE_MAX) { fclose(fp); return NULL; }
-    char* buf = (char*)malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }
-    fclose(fp);
-    buf[(size_t)sz] = '\0';
+    char* buf = NULL;
+    size_t sz = 0;
+    if (!_meme_try_read_file_raw(path, &buf, &sz)) return NULL;
     size_t i = 0;
     _MemeJV* root = NULL;
     if (!_meme_parse_jv(buf, &i, &root, 0)) { free(buf); return NULL; }
     _meme_skip_ws(buf, &i);
-    if (buf[i] != '\0') { _meme_free_jv(root); free(buf); return NULL; }
+    if (i != sz || buf[i] != '\0') { _meme_free_jv(root); free(buf); return NULL; }
     free(buf);
     return root;
 }
@@ -1990,7 +2301,15 @@ static inline char* _meme_format_json_float(double v) {
 static inline char* _meme_escape_json_str(const char* s) {
     if (!s) s = "";
     size_t len = strlen(s);
+    if (len > (SIZE_MAX - 3) / 6) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
     char* buf = (char*)malloc(len * 6 + 3);
+    if (!buf) {
+        printf("Error: out of memory\n");
+        exit(1);
+    }
     char* p = buf;
     *p++ = '"';
     for (size_t i = 0; i < len; i++) {
@@ -2011,7 +2330,39 @@ static inline char* _meme_escape_json_str(const char* s) {
     return buf;
 }
 
-static meme_list_String get_c_headers(void);
+static inline meme_opt_List_String _meme_read_json_list_string_opt(const char* path) {
+    _MemeJV* root = _meme_read_json_file(path);
+    if (!root || root->kind != _MEME_J_ARR) {
+        _meme_free_jv(root);
+        return (meme_opt_List_String){0};
+    }
+    meme_list_String list = _meme_list_String_new();
+    for (size_t i = 0; i < root->arr_len; ++i) {
+        _MemeJV* it = root->arr[i];
+        if (!it || it->kind != _MEME_J_STR) {
+            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);
+            free(list.data);
+            _meme_free_jv(root);
+            return (meme_opt_List_String){0};
+        }
+        char* s = (char*)malloc(strlen(it->str) + 1);
+        if (!s) {
+            for (int64_t j = 0; j < list.len; ++j) free((void*)list.data[j]);
+            free(list.data);
+            _meme_free_jv(root);
+            return (meme_opt_List_String){0};
+        }
+        strcpy(s, it->str);
+        _meme_list_String_append(&list, s);
+    }
+    _meme_free_jv(root);
+    return (meme_opt_List_String){ .present = true, .value = list };
+}
+static inline meme_list_String _meme_read_json_list_string_or(const char* path, meme_list_String dflt) {
+    meme_opt_List_String o = _meme_read_json_list_string_opt(path);
+    return o.present ? o.value : dflt;
+}
+static meme_list_String get_c_headers(bool);
 static meme_list_String get_c_runtime_helpers(void);
 static meme_list_String get_c_str_helpers(void);
 static meme_list_String get_c_file_helpers(void);
@@ -2024,7 +2375,9 @@ static meme_list_String get_c_str_container_helpers(void);
 static meme_list_String get_c_file_container_helpers(void);
 static meme_list_String get_c_json_parser_helpers(void);
 static meme_list_String get_c_json_writer_helpers(void);
-static meme_list_String get_c_headers(void) {
+static meme_list_String get_c_process_helpers(bool, bool, bool, bool, bool, bool, bool);
+static meme_list_String get_c_headers(bool use_process) {
+    (void)use_process;
     meme_list_String lines = _meme_list_String_new();
     (void)lines;
     _meme_list_String_append(&lines, "// Generated by Memelang C Backend (C11 standard)");
@@ -2046,6 +2399,11 @@ static meme_list_String get_c_headers(void) {
     _meme_list_String_append(&lines, "#include <dirent.h>");
     _meme_list_String_append(&lines, "#include <unistd.h>");
     _meme_list_String_append(&lines, "#include <time.h>");
+    if (use_process) {
+        _meme_list_String_append(&lines, "#include <poll.h>");
+        _meme_list_String_append(&lines, "#include <signal.h>");
+        _meme_list_String_append(&lines, "#include <sys/wait.h>");
+    }
     _meme_list_String_append(&lines, "");
     return lines;
 }
@@ -2065,6 +2423,7 @@ static meme_list_String get_c_runtime_helpers(void) {
     _meme_list_String_append(&lines, "    sb.cap = 64;");
     _meme_list_String_append(&lines, "    sb.len = 0;");
     _meme_list_String_append(&lines, "    sb.data = (char*)malloc(sb.cap);");
+    _meme_list_String_append(&lines, "    if (!sb.data) { printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "    sb.data[0] = '\\0';");
     _meme_list_String_append(&lines, "    return sb;");
     _meme_list_String_append(&lines, "}");
@@ -2072,9 +2431,20 @@ static meme_list_String get_c_runtime_helpers(void) {
     _meme_list_String_append(&lines, "static inline void _meme_sb_append(_MemeSB* sb, const char* s) {");
     _meme_list_String_append(&lines, "    if (!s) return;");
     _meme_list_String_append(&lines, "    size_t slen = strlen(s);");
-    _meme_list_String_append(&lines, "    if (sb->len + slen + 1 > sb->cap) {");
-    _meme_list_String_append(&lines, "        sb->cap = (sb->len + slen + 1) * 2;");
-    _meme_list_String_append(&lines, "        sb->data = (char*)realloc(sb->data, sb->cap);");
+    _meme_list_String_append(&lines, "    if (slen > SIZE_MAX - 1 || sb->len > SIZE_MAX - 1 - slen) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    size_t needed = sb->len + slen + 1;");
+    _meme_list_String_append(&lines, "    if (needed > sb->cap) {");
+    _meme_list_String_append(&lines, "        size_t ncap = (needed <= SIZE_MAX / 2) ? (needed * 2) : needed;");
+    _meme_list_String_append(&lines, "        char* nb = (char*)realloc(sb->data, ncap);");
+    _meme_list_String_append(&lines, "        if (!nb) {");
+    _meme_list_String_append(&lines, "            printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "        sb->data = nb;");
+    _meme_list_String_append(&lines, "        sb->cap = ncap;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    memcpy(sb->data + sb->len, s, slen);");
     _meme_list_String_append(&lines, "    sb->len += slen;");
@@ -2082,9 +2452,21 @@ static meme_list_String get_c_runtime_helpers(void) {
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "");
     _meme_list_String_append(&lines, "static inline void _meme_sb_append_char(_MemeSB* sb, char c) {");
-    _meme_list_String_append(&lines, "    if (sb->len + 2 > sb->cap) {");
-    _meme_list_String_append(&lines, "        sb->cap = (sb->cap + 2) * 2;");
-    _meme_list_String_append(&lines, "        sb->data = (char*)realloc(sb->data, sb->cap);");
+    _meme_list_String_append(&lines, "    if (sb->len > SIZE_MAX - 2) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    size_t needed = sb->len + 2;");
+    _meme_list_String_append(&lines, "    if (needed > sb->cap) {");
+    _meme_list_String_append(&lines, "        size_t ncap = (sb->cap <= SIZE_MAX / 2) ? (sb->cap * 2) : needed;");
+    _meme_list_String_append(&lines, "        if (ncap < needed) ncap = needed;");
+    _meme_list_String_append(&lines, "        char* nb = (char*)realloc(sb->data, ncap);");
+    _meme_list_String_append(&lines, "        if (!nb) {");
+    _meme_list_String_append(&lines, "            printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "        sb->data = nb;");
+    _meme_list_String_append(&lines, "        sb->cap = ncap;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    sb->data[sb->len++] = c;");
     _meme_list_String_append(&lines, "    sb->data[sb->len] = '\\0';");
@@ -2163,6 +2545,7 @@ static meme_list_String get_c_str_helpers(void) {
     _meme_list_String_append(&lines, "    while (b > a && isspace((unsigned char)s[b - 1])) b--;");
     _meme_list_String_append(&lines, "    size_t len = b - a;");
     _meme_list_String_append(&lines, "    char* res = (char*)malloc(len + 1);");
+    _meme_list_String_append(&lines, "    if (!res) { printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "    memcpy(res, s + a, len);");
     _meme_list_String_append(&lines, "    res[len] = '\\0';");
     _meme_list_String_append(&lines, "    return res;");
@@ -2485,6 +2868,26 @@ static meme_list_String get_c_str_helpers(void) {
 static meme_list_String get_c_file_helpers(void) {
     meme_list_String lines = _meme_list_String_new();
     (void)lines;
+    _meme_list_String_append(&lines, "static inline bool _meme_has_symlink_ancestor(const char* p) {");
+    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0') return false;");
+    _meme_list_String_append(&lines, "    size_t plen = strlen(p);");
+    _meme_list_String_append(&lines, "    char* buf = (char*)malloc(plen + 1);");
+    _meme_list_String_append(&lines, "    if (!buf) { printf(\"Error: out of memory\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    memcpy(buf, p, plen + 1);");
+    _meme_list_String_append(&lines, "    for (size_t i = 0; i < plen; i++) {");
+    _meme_list_String_append(&lines, "        if (buf[i] == '/' && i > 0 && buf[i - 1] != '/') {");
+    _meme_list_String_append(&lines, "            buf[i] = '\\0';");
+    _meme_list_String_append(&lines, "            struct stat lst;");
+    _meme_list_String_append(&lines, "            if (lstat(buf, &lst) == 0 && S_ISLNK(lst.st_mode)) {");
+    _meme_list_String_append(&lines, "                free(buf);");
+    _meme_list_String_append(&lines, "                return true;");
+    _meme_list_String_append(&lines, "            }");
+    _meme_list_String_append(&lines, "            buf[i] = '/';");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    free(buf);");
+    _meme_list_String_append(&lines, "    return false;");
+    _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline const char* _meme_resolve_path(const char* path) {");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
     _meme_list_String_append(&lines, "    struct stat st;");
@@ -2493,8 +2896,10 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    if (sd) {");
     _meme_list_String_append(&lines, "        const char* sds = _meme_trim(sd);");
     _meme_list_String_append(&lines, "        if (strlen(sds) > 0) {");
-    _meme_list_String_append(&lines, "            char* cand = (char*)malloc(strlen(sds) + strlen(p) + 2);");
-    _meme_list_String_append(&lines, "            sprintf(cand, \"%s/%s\", sds, p);");
+    _meme_list_String_append(&lines, "            size_t ccap = strlen(sds) + strlen(p) + 2;");
+    _meme_list_String_append(&lines, "            char* cand = (char*)malloc(ccap);");
+    _meme_list_String_append(&lines, "            if (!cand) { printf(\"Error: out of memory\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "            snprintf(cand, ccap, \"%s/%s\", sds, p);");
     _meme_list_String_append(&lines, "            if (stat(cand, &st) == 0) return cand;");
     _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
@@ -2506,70 +2911,68 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    if (stat(rp, &st) != 0) return false;");
     _meme_list_String_append(&lines, "    return S_ISREG(st.st_mode);");
     _meme_list_String_append(&lines, "}");
-    _meme_list_String_append(&lines, "static inline const char* _meme_read_file_string(const char* path) {");
+    _meme_list_String_append(&lines, "static inline bool _meme_try_read_file_raw(const char* path, char** out, size_t* out_len) {");
     _meme_list_String_append(&lines, "    const char* rp = _meme_resolve_path(path);");
+    _meme_list_String_append(&lines, "    int fd = open(rp, O_RDONLY | O_NONBLOCK);");
+    _meme_list_String_append(&lines, "    if (fd < 0) return false;");
     _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error reading file: %s\\n\", path);");
-    _meme_list_String_append(&lines, "        exit(1);");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    FILE* f = fopen(rp, \"rb\");");
-    _meme_list_String_append(&lines, "    if (!f) {");
-    _meme_list_String_append(&lines, "        printf(\"Error reading file: %s\\n\", path);");
-    _meme_list_String_append(&lines, "        exit(1);");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) {");
-    _meme_list_String_append(&lines, "        fclose(f);");
-    _meme_list_String_append(&lines, "        printf(\"Error reading file: %s\\n\", path);");
-    _meme_list_String_append(&lines, "        exit(1);");
-    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }");
+    _meme_list_String_append(&lines, "    int fl = fcntl(fd, F_GETFL, 0);");
+    _meme_list_String_append(&lines, "    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);");
+    _meme_list_String_append(&lines, "    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { close(fd); return false; }");
+    _meme_list_String_append(&lines, "    FILE* f = fdopen(fd, \"rb\");");
+    _meme_list_String_append(&lines, "    if (!f) { close(fd); return false; }");
     _meme_list_String_append(&lines, "    size_t sz = (size_t)st.st_size;");
     _meme_list_String_append(&lines, "    char* buf = (char*)malloc(sz + 1);");
-    _meme_list_String_append(&lines, "    if (!buf) {");
-    _meme_list_String_append(&lines, "        fclose(f);");
-    _meme_list_String_append(&lines, "        printf(\"Error reading file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "    if (!buf) { fclose(f); return false; }");
+    _meme_list_String_append(&lines, "    size_t n = fread(buf, 1, sz, f);");
+    _meme_list_String_append(&lines, "    int rerr = ferror(f);");
+    _meme_list_String_append(&lines, "    fclose(f);");
+    _meme_list_String_append(&lines, "    if (rerr) { free(buf); return false; }");
+    _meme_list_String_append(&lines, "    buf[n] = '\\0';");
+    _meme_list_String_append(&lines, "    if (out_len) *out_len = n;");
+    _meme_list_String_append(&lines, "    *out = buf;");
+    _meme_list_String_append(&lines, "    return true;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline bool _meme_try_read_file_string(const char* path, char** out) {");
+    _meme_list_String_append(&lines, "    return _meme_try_read_file_raw(path, out, NULL);");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline const char* _meme_read_file_string(const char* path) {");
+    _meme_list_String_append(&lines, "    char* buf = NULL;");
+    _meme_list_String_append(&lines, "    if (!_meme_try_read_file_string(path, &buf)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error reading file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    size_t n = fread(buf, 1, sz, f);");
-    _meme_list_String_append(&lines, "    fclose(f);");
-    _meme_list_String_append(&lines, "    buf[n] = '\\0';");
     _meme_list_String_append(&lines, "    return buf;");
     _meme_list_String_append(&lines, "}");
-    _meme_list_String_append(&lines, "static unsigned long _meme_tmp_seq = 0;");
     _meme_list_String_append(&lines, "static inline void _meme_write_file(const char* path, const char* content) {");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
-    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0') {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "    size_t p_len = strlen(p);");
+    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    struct stat lst;");
     _meme_list_String_append(&lines, "    if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* slash = strrchr(p, '/');");
     _meme_list_String_append(&lines, "    size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;");
-    _meme_list_String_append(&lines, "    size_t p_len = strlen(p);");
-    _meme_list_String_append(&lines, "    char* tmp_path = (char*)malloc(p_len + 64);");
+    _meme_list_String_append(&lines, "    char* tmp_path = (char*)malloc(dir_len + 32);");
     _meme_list_String_append(&lines, "    if (!tmp_path) {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    int fd = -1;");
-    _meme_list_String_append(&lines, "    for (int attempt = 0; attempt < 32; attempt++) {");
-    _meme_list_String_append(&lines, "        _meme_tmp_seq++;");
-    _meme_list_String_append(&lines, "        if (dir_len > 0) {");
-    _meme_list_String_append(&lines, "            memcpy(tmp_path, p, dir_len);");
-    _meme_list_String_append(&lines, "            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, \".meme_tmp_%ld_%lu\", (long)getpid(), _meme_tmp_seq);");
-    _meme_list_String_append(&lines, "        } else {");
-    _meme_list_String_append(&lines, "            snprintf(tmp_path, p_len + 64, \".meme_tmp_%ld_%lu\", (long)getpid(), _meme_tmp_seq);");
-    _meme_list_String_append(&lines, "        }");
-    _meme_list_String_append(&lines, "        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);");
-    _meme_list_String_append(&lines, "        if (fd >= 0 || errno != EEXIST) break;");
+    _meme_list_String_append(&lines, "    if (dir_len > 0) memcpy(tmp_path, p, dir_len);");
+    _meme_list_String_append(&lines, "    memcpy(tmp_path + dir_len, \".meme_tmp_XXXXXX\", 17);");
+    _meme_list_String_append(&lines, "    int fd = mkstemp(tmp_path);");
+    _meme_list_String_append(&lines, "    if (fd >= 0 && fchmod(fd, 0644) != 0) {");
+    _meme_list_String_append(&lines, "        close(fd); unlink(tmp_path); fd = -1;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (fd < 0) {");
     _meme_list_String_append(&lines, "        free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (content) {");
@@ -2582,7 +2985,7 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "                close(fd);");
     _meme_list_String_append(&lines, "                unlink(tmp_path);");
     _meme_list_String_append(&lines, "                free(tmp_path);");
-    _meme_list_String_append(&lines, "                printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "                printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "                exit(1);");
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            off += (size_t)w;");
@@ -2591,39 +2994,48 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    if (close(fd) != 0) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path);");
     _meme_list_String_append(&lines, "        free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path);");
     _meme_list_String_append(&lines, "        free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (rename(tmp_path, p) != 0) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path);");
     _meme_list_String_append(&lines, "        free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    free(tmp_path);");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline void _meme_append_file(const char* path, const char* content) {");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
-    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0') {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "    size_t p_len = strlen(p);");
+    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    struct stat lst;");
     _meme_list_String_append(&lines, "    if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);");
+    _meme_list_String_append(&lines, "    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0644);");
     _meme_list_String_append(&lines, "    if (fd < 0) {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    struct stat fst;");
+    _meme_list_String_append(&lines, "    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {");
+    _meme_list_String_append(&lines, "        close(fd);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    int fl = fcntl(fd, F_GETFL, 0);");
+    _meme_list_String_append(&lines, "    if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);");
     _meme_list_String_append(&lines, "    if (content) {");
     _meme_list_String_append(&lines, "        size_t len = strlen(content);");
     _meme_list_String_append(&lines, "        size_t off = 0;");
@@ -2632,62 +3044,65 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "            if (w <= 0) {");
     _meme_list_String_append(&lines, "                if (w < 0 && errno == EINTR) continue;");
     _meme_list_String_append(&lines, "                close(fd);");
-    _meme_list_String_append(&lines, "                printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "                printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "                exit(1);");
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            off += (size_t)w;");
     _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (close(fd) != 0) {");
-    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error writing file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const char* err_verb, const char* orig_src) {");
-    _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
-    _meme_list_String_append(&lines, "        exit(1);");
-    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(dst);");
-    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0') {");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "    size_t p_len = strlen(p);");
+    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0' || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    struct stat lst;");
     _meme_list_String_append(&lines, "    if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    FILE* fin = fopen(rsrc, \"rb\");");
+    _meme_list_String_append(&lines, "    int fin_fd = open(rsrc, O_RDONLY | O_NONBLOCK);");
+    _meme_list_String_append(&lines, "    if (fin_fd < 0) {");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    struct stat st;");
+    _meme_list_String_append(&lines, "    if (fstat(fin_fd, &st) != 0 || !S_ISREG(st.st_mode)) {");
+    _meme_list_String_append(&lines, "        close(fin_fd);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    int fl = fcntl(fin_fd, F_GETFL, 0);");
+    _meme_list_String_append(&lines, "    if (fl >= 0) fcntl(fin_fd, F_SETFL, fl & ~O_NONBLOCK);");
+    _meme_list_String_append(&lines, "    FILE* fin = fdopen(fin_fd, \"rb\");");
     _meme_list_String_append(&lines, "    if (!fin) {");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        close(fin_fd);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* slash = strrchr(p, '/');");
     _meme_list_String_append(&lines, "    size_t dir_len = slash ? (size_t)(slash - p + 1) : 0;");
-    _meme_list_String_append(&lines, "    size_t p_len = strlen(p);");
-    _meme_list_String_append(&lines, "    char* tmp_path = (char*)malloc(p_len + 64);");
+    _meme_list_String_append(&lines, "    char* tmp_path = (char*)malloc(dir_len + 32);");
     _meme_list_String_append(&lines, "    if (!tmp_path) {");
     _meme_list_String_append(&lines, "        fclose(fin);");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    int fd = -1;");
-    _meme_list_String_append(&lines, "    for (int attempt = 0; attempt < 32; attempt++) {");
-    _meme_list_String_append(&lines, "        _meme_tmp_seq++;");
-    _meme_list_String_append(&lines, "        if (dir_len > 0) {");
-    _meme_list_String_append(&lines, "            memcpy(tmp_path, p, dir_len);");
-    _meme_list_String_append(&lines, "            snprintf(tmp_path + dir_len, p_len + 64 - dir_len, \".meme_tmp_%ld_%lu\", (long)getpid(), _meme_tmp_seq);");
-    _meme_list_String_append(&lines, "        } else {");
-    _meme_list_String_append(&lines, "            snprintf(tmp_path, p_len + 64, \".meme_tmp_%ld_%lu\", (long)getpid(), _meme_tmp_seq);");
-    _meme_list_String_append(&lines, "        }");
-    _meme_list_String_append(&lines, "        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);");
-    _meme_list_String_append(&lines, "        if (fd >= 0 || errno != EEXIST) break;");
+    _meme_list_String_append(&lines, "    if (dir_len > 0) memcpy(tmp_path, p, dir_len);");
+    _meme_list_String_append(&lines, "    memcpy(tmp_path + dir_len, \".meme_tmp_XXXXXX\", 17);");
+    _meme_list_String_append(&lines, "    int fd = mkstemp(tmp_path);");
+    _meme_list_String_append(&lines, "    if (fd >= 0 && fchmod(fd, 0644) != 0) {");
+    _meme_list_String_append(&lines, "        close(fd); unlink(tmp_path); fd = -1;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (fd < 0) {");
     _meme_list_String_append(&lines, "        free(tmp_path); fclose(fin);");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    char buf[8192];");
@@ -2699,7 +3114,7 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "            if (w <= 0) {");
     _meme_list_String_append(&lines, "                if (w < 0 && errno == EINTR) continue;");
     _meme_list_String_append(&lines, "                fclose(fin); close(fd); unlink(tmp_path); free(tmp_path);");
-    _meme_list_String_append(&lines, "                printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "                printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "                exit(1);");
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            off += (size_t)w;");
@@ -2709,17 +3124,17 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    fclose(fin);");
     _meme_list_String_append(&lines, "    if (rerr || close(fd) != 0) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path); free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (lstat(p, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode))) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path); free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (rename(tmp_path, p) != 0) {");
     _meme_list_String_append(&lines, "        unlink(tmp_path); free(tmp_path);");
-    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src);");
+    _meme_list_String_append(&lines, "        printf(\"Error %s file: %s\\n\", err_verb, orig_src ? orig_src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    free(tmp_path);");
@@ -2729,37 +3144,55 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline void _meme_move_file(const char* src, const char* dst) {");
     _meme_list_String_append(&lines, "    const char* rsrc = _meme_trim(src);");
+    _meme_list_String_append(&lines, "    if (!rsrc || rsrc[0] == '\\0' || _meme_has_symlink_ancestor(rsrc)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error moving file: %s\\n\", src ? src : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    struct stat st;");
     _meme_list_String_append(&lines, "    if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error moving file: %s\\n\", src);");
+    _meme_list_String_append(&lines, "        printf(\"Error moving file: %s\\n\", src ? src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* target = _meme_trim(dst);");
+    _meme_list_String_append(&lines, "    size_t t_len = strlen(target);");
     _meme_list_String_append(&lines, "    struct stat lst;");
-    _meme_list_String_append(&lines, "    if (!target || target[0] == '\\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {");
-    _meme_list_String_append(&lines, "        printf(\"Error moving file: %s\\n\", src);");
+    _meme_list_String_append(&lines, "    if (!target || target[0] == '\\0' || target[t_len - 1] == '/' || _meme_has_symlink_ancestor(target) || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {");
+    _meme_list_String_append(&lines, "        printf(\"Error moving file: %s\\n\", src ? src : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (rename(rsrc, target) != 0) {");
-    _meme_list_String_append(&lines, "        _meme_copy_file_raw(rsrc, dst, \"moving\", src);");
-    _meme_list_String_append(&lines, "        unlink(rsrc);");
+    _meme_list_String_append(&lines, "        if (errno != EXDEV) {");
+    _meme_list_String_append(&lines, "            printf(\"Error moving file: %s\\n\", src ? src : \"\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "        _meme_copy_file_raw(rsrc, target, \"moving\", src);");
+    _meme_list_String_append(&lines, "        if (unlink(rsrc) != 0) {");
+    _meme_list_String_append(&lines, "            printf(\"Error moving file: %s\\n\", src ? src : \"\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline void _meme_rename_file(const char* path, const char* new_name) {");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
+    _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0' || _meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    struct stat st;");
     _meme_list_String_append(&lines, "    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* nn = _meme_trim(new_name);");
-    _meme_list_String_append(&lines, "    const char* last_slash_nn = strrchr(nn, '/');");
-    _meme_list_String_append(&lines, "    if (last_slash_nn) nn = last_slash_nn + 1;");
+    _meme_list_String_append(&lines, "    if (!nn || nn[0] == '\\0' || strcmp(nn, \".\") == 0 || strcmp(nn, \"..\") == 0 || strchr(nn, '/') != NULL || strchr(nn, '\\\\') != NULL) {");
+    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    const char* last_slash_p = strrchr(p, '/');");
     _meme_list_String_append(&lines, "    size_t nn_len = strlen(nn);");
     _meme_list_String_append(&lines, "    size_t tcap = (last_slash_p ? (size_t)(last_slash_p - p) + 1 : 0) + nn_len + 1;");
     _meme_list_String_append(&lines, "    char* target = (char*)malloc(tcap);");
-    _meme_list_String_append(&lines, "    if (!target) { printf(\"Error renaming file: %s\\n\", path); exit(1); }");
+    _meme_list_String_append(&lines, "    if (!target) { printf(\"Error renaming file: %s\\n\", path ? path : \"\"); exit(1); }");
     _meme_list_String_append(&lines, "    if (last_slash_p) {");
     _meme_list_String_append(&lines, "        size_t dir_len = (size_t)(last_slash_p - p);");
     _meme_list_String_append(&lines, "        memcpy(target, p, dir_len);");
@@ -2771,24 +3204,38 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    struct stat lst;");
     _meme_list_String_append(&lines, "    if (target[0] == '\\0' || (lstat(target, &lst) == 0 && (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)))) {");
     _meme_list_String_append(&lines, "        free(target);");
-    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (rename(p, target) != 0) {");
+    _meme_list_String_append(&lines, "        if (errno != EXDEV) {");
+    _meme_list_String_append(&lines, "            free(target);");
+    _meme_list_String_append(&lines, "            printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "        _meme_copy_file_raw(p, target, \"renaming\", path);");
-    _meme_list_String_append(&lines, "        unlink(p);");
+    _meme_list_String_append(&lines, "        if (unlink(p) != 0) {");
+    _meme_list_String_append(&lines, "            free(target);");
+    _meme_list_String_append(&lines, "            printf(\"Error renaming file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    free(target);");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline void _meme_delete_file(const char* path) {");
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
-    _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error deleting file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "    size_t p_len = p ? strlen(p) : 0;");
+    _meme_list_String_append(&lines, "    if (!p || p_len == 0 || p[p_len - 1] == '/' || _meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error deleting file: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    struct stat lst;");
+    _meme_list_String_append(&lines, "    if (lstat(p, &lst) != 0 || !S_ISREG(lst.st_mode)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error deleting file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    if (unlink(p) != 0) {");
-    _meme_list_String_append(&lines, "        printf(\"Error deleting file: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error deleting file: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "}");
@@ -2796,23 +3243,34 @@ static meme_list_String get_c_file_helpers(void) {
     _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
     _meme_list_String_append(&lines, "    size_t plen = strlen(p);");
     _meme_list_String_append(&lines, "    if (plen == 0) return;");
+    _meme_list_String_append(&lines, "    if (_meme_has_symlink_ancestor(p)) {");
+    _meme_list_String_append(&lines, "        printf(\"Error creating directory: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    char* tmp = (char*)malloc(plen + 1);");
-    _meme_list_String_append(&lines, "    if (!tmp) { printf(\"Error creating directory: %s\\n\", path); exit(1); }");
+    _meme_list_String_append(&lines, "    if (!tmp) { printf(\"Error creating directory: %s\\n\", path ? path : \"\"); exit(1); }");
     _meme_list_String_append(&lines, "    memcpy(tmp, p, plen + 1);");
     _meme_list_String_append(&lines, "    size_t len = plen;");
-    _meme_list_String_append(&lines, "    if (tmp[len - 1] == '/') tmp[len - 1] = '\\0';");
+    _meme_list_String_append(&lines, "    while (len > 1 && tmp[len - 1] == '/') { tmp[--len] = '\\0'; }");
     _meme_list_String_append(&lines, "    for (char* s = tmp + 1; *s; s++) {");
-    _meme_list_String_append(&lines, "        if (*s == '/') {");
+    _meme_list_String_append(&lines, "        if (*s == '/' && s > tmp && s[-1] != '/') {");
     _meme_list_String_append(&lines, "            *s = '\\0';");
-    _meme_list_String_append(&lines, "            mkdir(tmp, 0777);");
+    _meme_list_String_append(&lines, "            if (mkdir(tmp, 0755) != 0) {");
+    _meme_list_String_append(&lines, "                struct stat lst;");
+    _meme_list_String_append(&lines, "                if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {");
+    _meme_list_String_append(&lines, "                    free(tmp);");
+    _meme_list_String_append(&lines, "                    printf(\"Error creating directory: %s\\n\", path ? path : \"\");");
+    _meme_list_String_append(&lines, "                    exit(1);");
+    _meme_list_String_append(&lines, "                }");
+    _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            *s = '/';");
     _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    if (mkdir(tmp, 0777) != 0 && errno != EEXIST) {");
-    _meme_list_String_append(&lines, "        struct stat st;");
-    _meme_list_String_append(&lines, "        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {");
+    _meme_list_String_append(&lines, "    if (mkdir(tmp, 0755) != 0) {");
+    _meme_list_String_append(&lines, "        struct stat lst;");
+    _meme_list_String_append(&lines, "        if (errno != EEXIST || lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {");
     _meme_list_String_append(&lines, "            free(tmp);");
-    _meme_list_String_append(&lines, "            printf(\"Error creating directory: %s\\n\", path);");
+    _meme_list_String_append(&lines, "            printf(\"Error creating directory: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "            exit(1);");
     _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "    }");
@@ -2834,30 +3292,6 @@ static meme_list_String get_c_input_helpers(void) {
     _meme_list_String_append(&lines, "        s1++; s2++;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    return tolower((unsigned char)*s1) - tolower((unsigned char)*s2);");
-    _meme_list_String_append(&lines, "}");
-    _meme_list_String_append(&lines, "static inline char* _meme_read_line(const char* prompt) {");
-    _meme_list_String_append(&lines, "    const char* q = getenv(\"MEME_QUIET_PROMPTS\");");
-    _meme_list_String_append(&lines, "    bool quiet = false;");
-    _meme_list_String_append(&lines, "    if (q) {");
-    _meme_list_String_append(&lines, "        if (strcmp(q, \"1\") == 0 || _meme_strcasecmp(q, \"true\") == 0 || _meme_strcasecmp(q, \"yes\") == 0) quiet = true;");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    if (prompt && prompt[0] != '\\0' && !quiet) {");
-    _meme_list_String_append(&lines, "        printf(\"%s\", prompt);");
-    _meme_list_String_append(&lines, "        fflush(stdout);");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    char buf[4096];");
-    _meme_list_String_append(&lines, "    if (!fgets(buf, sizeof(buf), stdin)) {");
-    _meme_list_String_append(&lines, "        char* empty = (char*)malloc(1);");
-    _meme_list_String_append(&lines, "        empty[0] = '\\0';");
-    _meme_list_String_append(&lines, "        return empty;");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    size_t len = strlen(buf);");
-    _meme_list_String_append(&lines, "    while (len > 0 && (buf[len - 1] == '\\n' || buf[len - 1] == '\\r')) {");
-    _meme_list_String_append(&lines, "        buf[--len] = '\\0';");
-    _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    char* res = (char*)malloc(len + 1);");
-    _meme_list_String_append(&lines, "    memcpy(res, buf, len + 1);");
-    _meme_list_String_append(&lines, "    return res;");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline int64_t _meme_parse_int(const char* s) {");
     _meme_list_String_append(&lines, "    if (!s) {");
@@ -2981,19 +3415,32 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "        _meme_sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "}");
-    _meme_list_String_append(&lines, "static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {");
-    _meme_list_String_append(&lines, "    const char* rp = _meme_resolve_path(path);");
-    _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        char buf[256]; snprintf(buf, sizeof(buf), \"cannot open %s\", path); _meme_json_fail(buf);");
+    _meme_list_String_append(&lines, "static inline void _meme_push_json_tok(_MemeJsonTok** toks, size_t* count, size_t* cap, _MemeJsonKind kind, char* s, bool b) {");
+    _meme_list_String_append(&lines, "    if (*count >= *cap) {");
+    _meme_list_String_append(&lines, "        if (*cap > SIZE_MAX / 2 / sizeof(_MemeJsonTok)) {");
+    _meme_list_String_append(&lines, "            printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "        size_t ncap = (*cap) * 2;");
+    _meme_list_String_append(&lines, "        _MemeJsonTok* nt = (_MemeJsonTok*)realloc(*toks, sizeof(_MemeJsonTok) * ncap);");
+    _meme_list_String_append(&lines, "        if (!nt) {");
+    _meme_list_String_append(&lines, "            printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "            exit(1);");
+    _meme_list_String_append(&lines, "        }");
+    _meme_list_String_append(&lines, "        *toks = nt;");
+    _meme_list_String_append(&lines, "        *cap = ncap;");
     _meme_list_String_append(&lines, "    }");
-    _meme_list_String_append(&lines, "    FILE* f = fopen(rp, \"rb\");");
-    _meme_list_String_append(&lines, "    if (!f) { char buf[256]; snprintf(buf, sizeof(buf), \"cannot open %s\", path); _meme_json_fail(buf); }");
-    _meme_list_String_append(&lines, "    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); _meme_json_fail(\"file too large\"); }");
-    _meme_list_String_append(&lines, "    size_t sz = (size_t)st.st_size;");
-    _meme_list_String_append(&lines, "    char* raw = (char*)malloc(sz + 1);");
-    _meme_list_String_append(&lines, "    if (!raw) { fclose(f); _meme_json_fail(\"out of memory\"); }");
-    _meme_list_String_append(&lines, "    size_t n = fread(raw, 1, sz, f); fclose(f); raw[n] = '\\0';");
+    _meme_list_String_append(&lines, "    (*toks)[*count].kind = kind;");
+    _meme_list_String_append(&lines, "    (*toks)[*count].s = s;");
+    _meme_list_String_append(&lines, "    (*toks)[*count].b = b;");
+    _meme_list_String_append(&lines, "    (*count)++;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline size_t _meme_parse_json_tokens(const char* path, _MemeJsonTok** out_tokens) {");
+    _meme_list_String_append(&lines, "    char* raw = NULL;");
+    _meme_list_String_append(&lines, "    size_t n = 0;");
+    _meme_list_String_append(&lines, "    if (!_meme_try_read_file_raw(path, &raw, &n)) {");
+    _meme_list_String_append(&lines, "        char buf[256]; snprintf(buf, sizeof(buf), \"cannot open %s\", path ? path : \"\"); _meme_json_fail(buf);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    size_t i = 0;");
     _meme_list_String_append(&lines, "    while (i < n && isspace((unsigned char)raw[i])) i++;");
     _meme_list_String_append(&lines, "    if (i >= n || raw[i] != '[') _meme_json_fail(\"expected JSON array\");");
@@ -3002,11 +3449,12 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "    size_t cap = 16;");
     _meme_list_String_append(&lines, "    size_t count = 0;");
     _meme_list_String_append(&lines, "    _MemeJsonTok* toks = (_MemeJsonTok*)malloc(sizeof(_MemeJsonTok) * cap);");
-    _meme_list_String_append(&lines, "    if (!toks) _meme_json_fail(\"out of memory\");");
+    _meme_list_String_append(&lines, "    if (!toks) { printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "    if (i < n && raw[i] == ']') {");
     _meme_list_String_append(&lines, "        i++;");
     _meme_list_String_append(&lines, "        while (i < n && isspace((unsigned char)raw[i])) i++;");
     _meme_list_String_append(&lines, "        if (i != n) _meme_json_fail(\"trailing data after JSON array\");");
+    _meme_list_String_append(&lines, "        free(raw);");
     _meme_list_String_append(&lines, "        *out_tokens = toks;");
     _meme_list_String_append(&lines, "        return 0;");
     _meme_list_String_append(&lines, "    }");
@@ -3030,7 +3478,7 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "                        case 'r': _meme_sb_append_char(&sb, '\\r'); break;");
     _meme_list_String_append(&lines, "                        case 't': _meme_sb_append_char(&sb, '\\t'); break;");
     _meme_list_String_append(&lines, "                        case 'u': {");
-    _meme_list_String_append(&lines, "                            if (i + 4 >= n) _meme_json_fail(\"invalid unicode escape\");");
+    _meme_list_String_append(&lines, "                            if (n - i <= 4) _meme_json_fail(\"invalid unicode escape\");");
     _meme_list_String_append(&lines, "                            char hex[5] = { raw[i+1], raw[i+2], raw[i+3], raw[i+4], '\\0' };");
     _meme_list_String_append(&lines, "                            char* hend = NULL;");
     _meme_list_String_append(&lines, "                            unsigned long cp = strtoul(hex, &hend, 16);");
@@ -3048,8 +3496,7 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            if (i >= n || raw[i] != '\"') _meme_json_fail(\"unterminated string literal\");");
     _meme_list_String_append(&lines, "            i++;");
-    _meme_list_String_append(&lines, "            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail(\"out of memory\"); toks = tmp_t; }");
-    _meme_list_String_append(&lines, "            toks[count].kind = _MEME_JSON_STR; toks[count].s = sb.data; toks[count].b = false; count++;");
+    _meme_list_String_append(&lines, "            _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_STR, sb.data, false);");
     _meme_list_String_append(&lines, "        } else {");
     _meme_list_String_append(&lines, "            size_t start = i;");
     _meme_list_String_append(&lines, "            while (i < n && !isspace((unsigned char)raw[i]) && raw[i] != ',' && raw[i] != ']') {");
@@ -3060,19 +3507,19 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "            if (i == start) _meme_json_fail(\"expected element\");");
     _meme_list_String_append(&lines, "            size_t tlen = i - start;");
+    _meme_list_String_append(&lines, "            if (tlen > SIZE_MAX - 1) { printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "            char* tok = (char*)malloc(tlen + 1);");
-    _meme_list_String_append(&lines, "            if (!tok) _meme_json_fail(\"out of memory\");");
+    _meme_list_String_append(&lines, "            if (!tok) { printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "            memcpy(tok, raw + start, tlen);");
     _meme_list_String_append(&lines, "            tok[tlen] = '\\0';");
-    _meme_list_String_append(&lines, "            if (count >= cap) { cap *= 2; _MemeJsonTok* tmp_t = (_MemeJsonTok*)realloc(toks, sizeof(_MemeJsonTok) * cap); if (!tmp_t) _meme_json_fail(\"out of memory\"); toks = tmp_t; }");
     _meme_list_String_append(&lines, "            if (strcmp(tok, \"true\") == 0) {");
-    _meme_list_String_append(&lines, "                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = true; count++;");
+    _meme_list_String_append(&lines, "                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, true);");
     _meme_list_String_append(&lines, "            } else if (strcmp(tok, \"false\") == 0) {");
-    _meme_list_String_append(&lines, "                toks[count].kind = _MEME_JSON_BOOL; toks[count].s = tok; toks[count].b = false; count++;");
+    _meme_list_String_append(&lines, "                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_BOOL, tok, false);");
     _meme_list_String_append(&lines, "            } else if (strcmp(tok, \"null\") == 0) {");
     _meme_list_String_append(&lines, "                _meme_json_fail(\"JSON null is not allowed\");");
     _meme_list_String_append(&lines, "            } else {");
-    _meme_list_String_append(&lines, "                toks[count].kind = _MEME_JSON_NUM; toks[count].s = tok; toks[count].b = false; count++;");
+    _meme_list_String_append(&lines, "                _meme_push_json_tok(&toks, &count, &cap, _MEME_JSON_NUM, tok, false);");
     _meme_list_String_append(&lines, "            }");
     _meme_list_String_append(&lines, "        }");
     _meme_list_String_append(&lines, "        while (i < n && isspace((unsigned char)raw[i])) i++;");
@@ -3082,6 +3529,7 @@ static meme_list_String get_c_json_helpers(void) {
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    while (i < n && isspace((unsigned char)raw[i])) i++;");
     _meme_list_String_append(&lines, "    if (i != n) _meme_json_fail(\"trailing data after JSON array\");");
+    _meme_list_String_append(&lines, "    free(raw);");
     _meme_list_String_append(&lines, "    *out_tokens = toks;");
     _meme_list_String_append(&lines, "    return count;");
     _meme_list_String_append(&lines, "}");
@@ -3212,12 +3660,12 @@ static meme_list_String get_c_file_container_helpers(void) {
     _meme_list_String_append(&lines, "    const char* rpath = _meme_resolve_path(path);");
     _meme_list_String_append(&lines, "    struct stat st;");
     _meme_list_String_append(&lines, "    if (stat(rpath, &st) != 0 || !S_ISDIR(st.st_mode)) {");
-    _meme_list_String_append(&lines, "        printf(\"Error listing directory: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error listing directory: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    DIR* d = opendir(rpath);");
     _meme_list_String_append(&lines, "    if (!d) {");
-    _meme_list_String_append(&lines, "        printf(\"Error listing directory: %s\\n\", path);");
+    _meme_list_String_append(&lines, "        printf(\"Error listing directory: %s\\n\", path ? path : \"\");");
     _meme_list_String_append(&lines, "        exit(1);");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    meme_list_String res = _meme_list_String_new();");
@@ -3226,6 +3674,7 @@ static meme_list_String get_c_file_container_helpers(void) {
     _meme_list_String_append(&lines, "        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;");
     _meme_list_String_append(&lines, "        size_t elen = strlen(ent->d_name);");
     _meme_list_String_append(&lines, "        char* item = (char*)malloc(elen + 1);");
+    _meme_list_String_append(&lines, "        if (!item) { closedir(d); printf(\"Error: out of memory\\n\"); exit(1); }");
     _meme_list_String_append(&lines, "        memcpy(item, ent->d_name, elen + 1);");
     _meme_list_String_append(&lines, "        _meme_list_String_append(&res, item);");
     _meme_list_String_append(&lines, "    }");
@@ -3236,30 +3685,15 @@ static meme_list_String get_c_file_container_helpers(void) {
     _meme_list_String_append(&lines, "    return res;");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "static inline meme_opt_String _meme_read_file_string_opt(const char* path) {");
-    _meme_list_String_append(&lines, "    const char* rp = _meme_resolve_path(path);");
-    _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return (meme_opt_String){0};");
-    _meme_list_String_append(&lines, "    FILE* f = fopen(rp, \"rb\");");
-    _meme_list_String_append(&lines, "    if (!f) return (meme_opt_String){0};");
-    _meme_list_String_append(&lines, "    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)SIZE_MAX) { fclose(f); return (meme_opt_String){0}; }");
-    _meme_list_String_append(&lines, "    size_t sz = (size_t)st.st_size;");
-    _meme_list_String_append(&lines, "    char* buf = (char*)malloc(sz + 1);");
-    _meme_list_String_append(&lines, "    if (!buf) { fclose(f); return (meme_opt_String){0}; }");
-    _meme_list_String_append(&lines, "    size_t n = fread(buf, 1, sz, f);");
-    _meme_list_String_append(&lines, "    fclose(f);");
-    _meme_list_String_append(&lines, "    buf[n] = '\\0';");
+    _meme_list_String_append(&lines, "    char* buf = NULL;");
+    _meme_list_String_append(&lines, "    if (!_meme_try_read_file_string(path, &buf)) return (meme_opt_String){0};");
     _meme_list_String_append(&lines, "    return (meme_opt_String){ .present = true, .value = buf };");
     _meme_list_String_append(&lines, "}");
-    _meme_list_String_append(&lines, "static inline meme_list_String _meme_read_file_lines(const char* path) {");
-    _meme_list_String_append(&lines, "    const char* raw = _meme_read_file_string(path);");
+    _meme_list_String_append(&lines, "static inline meme_list_String _meme_split_lines(const char* raw) {");
     _meme_list_String_append(&lines, "    meme_list_String res = _meme_list_String_new();");
-    _meme_list_String_append(&lines, "    if (!raw || strlen(raw) == 0) {");
-    _meme_list_String_append(&lines, "        return res;");
-    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    if (!raw || raw[0] == '\\0') return res;");
     _meme_list_String_append(&lines, "    size_t len = strlen(raw);");
-    _meme_list_String_append(&lines, "    if (len > 0 && raw[len - 1] == '\\n') {");
-    _meme_list_String_append(&lines, "        len--;");
-    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    if (len > 0 && raw[len - 1] == '\\n') len--;");
     _meme_list_String_append(&lines, "    const char* p = raw;");
     _meme_list_String_append(&lines, "    const char* end = raw + len;");
     _meme_list_String_append(&lines, "    while (p <= end) {");
@@ -3274,6 +3708,26 @@ static meme_list_String get_c_file_container_helpers(void) {
     _meme_list_String_append(&lines, "        p = next_nl + 1;");
     _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    return res;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline meme_list_String _meme_read_file_lines(const char* path) {");
+    _meme_list_String_append(&lines, "    return _meme_split_lines(_meme_read_file_string(path));");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline meme_opt_List_String _meme_read_file_lines_opt(const char* path) {");
+    _meme_list_String_append(&lines, "    meme_opt_String o = _meme_read_file_string_opt(path);");
+    _meme_list_String_append(&lines, "    if (!o.present) return (meme_opt_List_String){0};");
+    _meme_list_String_append(&lines, "    return (meme_opt_List_String){ .present = true, .value = _meme_split_lines(o.value) };");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline meme_opt_String _meme_env_var(const char* name) {");
+    _meme_list_String_append(&lines, "    if (!name) return (meme_opt_String){0};");
+    _meme_list_String_append(&lines, "    const char* val = getenv(name);");
+    _meme_list_String_append(&lines, "    if (val != NULL) {");
+    _meme_list_String_append(&lines, "        size_t vn = strlen(val);");
+    _meme_list_String_append(&lines, "        char* copy = (char*)malloc(vn + 1);");
+    _meme_list_String_append(&lines, "        if (!copy) { printf(\"Error: out of memory\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "        memcpy(copy, val, vn + 1);");
+    _meme_list_String_append(&lines, "        return (meme_opt_String){ .present = true, .value = copy };");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    return (meme_opt_String){0};");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "");
     return lines;
@@ -3503,25 +3957,14 @@ static meme_list_String get_c_json_parser_helpers(void) {
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "");
     _meme_list_String_append(&lines, "static _MemeJV* _meme_read_json_file(const char* path) {");
-    _meme_list_String_append(&lines, "    const char* rp = _meme_resolve_path(path);");
-    _meme_list_String_append(&lines, "    struct stat st;");
-    _meme_list_String_append(&lines, "    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;");
-    _meme_list_String_append(&lines, "    FILE* fp = fopen(rp, \"rb\");");
-    _meme_list_String_append(&lines, "    if (!fp) return NULL;");
-    _meme_list_String_append(&lines, "    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }");
-    _meme_list_String_append(&lines, "    long sz = ftell(fp);");
-    _meme_list_String_append(&lines, "    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }");
-    _meme_list_String_append(&lines, "    if (sz < 0 || sz == LONG_MAX || (uint64_t)sz >= (uint64_t)SIZE_MAX) { fclose(fp); return NULL; }");
-    _meme_list_String_append(&lines, "    char* buf = (char*)malloc((size_t)sz + 1);");
-    _meme_list_String_append(&lines, "    if (!buf) { fclose(fp); return NULL; }");
-    _meme_list_String_append(&lines, "    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }");
-    _meme_list_String_append(&lines, "    fclose(fp);");
-    _meme_list_String_append(&lines, "    buf[(size_t)sz] = '\\0';");
+    _meme_list_String_append(&lines, "    char* buf = NULL;");
+    _meme_list_String_append(&lines, "    size_t sz = 0;");
+    _meme_list_String_append(&lines, "    if (!_meme_try_read_file_raw(path, &buf, &sz)) return NULL;");
     _meme_list_String_append(&lines, "    size_t i = 0;");
     _meme_list_String_append(&lines, "    _MemeJV* root = NULL;");
     _meme_list_String_append(&lines, "    if (!_meme_parse_jv(buf, &i, &root, 0)) { free(buf); return NULL; }");
     _meme_list_String_append(&lines, "    _meme_skip_ws(buf, &i);");
-    _meme_list_String_append(&lines, "    if (buf[i] != '\\0') { _meme_free_jv(root); free(buf); return NULL; }");
+    _meme_list_String_append(&lines, "    if (i != sz || buf[i] != '\\0') { _meme_free_jv(root); free(buf); return NULL; }");
     _meme_list_String_append(&lines, "    free(buf);");
     _meme_list_String_append(&lines, "    return root;");
     _meme_list_String_append(&lines, "}");
@@ -3552,7 +3995,15 @@ static meme_list_String get_c_json_writer_helpers(void) {
     _meme_list_String_append(&lines, "static inline char* _meme_escape_json_str(const char* s) {");
     _meme_list_String_append(&lines, "    if (!s) s = \"\";");
     _meme_list_String_append(&lines, "    size_t len = strlen(s);");
+    _meme_list_String_append(&lines, "    if (len > (SIZE_MAX - 3) / 6) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    char* buf = (char*)malloc(len * 6 + 3);");
+    _meme_list_String_append(&lines, "    if (!buf) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
     _meme_list_String_append(&lines, "    char* p = buf;");
     _meme_list_String_append(&lines, "    *p++ = '\"';");
     _meme_list_String_append(&lines, "    for (size_t i = 0; i < len; i++) {");
@@ -3573,6 +4024,402 @@ static meme_list_String get_c_json_writer_helpers(void) {
     _meme_list_String_append(&lines, "    return buf;");
     _meme_list_String_append(&lines, "}");
     _meme_list_String_append(&lines, "");
+    return lines;
+}
+
+static meme_list_String get_c_process_helpers(bool use_cmd, bool use_inter, bool use_cur_dir, bool use_chg_dir, bool use_set_env, bool use_rl_opt, bool use_input) {
+    (void)use_cmd;
+    (void)use_inter;
+    (void)use_cur_dir;
+    (void)use_chg_dir;
+    (void)use_set_env;
+    (void)use_rl_opt;
+    (void)use_input;
+    meme_list_String lines = _meme_list_String_new();
+    (void)lines;
+    if ((use_cmd || use_inter)) {
+        _meme_list_String_append(&lines, "static inline char** _meme_build_c_argv(meme_list_String argv) {");
+        _meme_list_String_append(&lines, "    if (argv.len <= 0 || !argv.data || !argv.data[0] || argv.data[0][0] == '\\0') return NULL;");
+        _meme_list_String_append(&lines, "    for (int64_t i = 0; i < argv.len; ++i) {");
+        _meme_list_String_append(&lines, "        if (!argv.data[i]) return NULL;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if ((uint64_t)argv.len > (uint64_t)(SIZE_MAX / sizeof(char*)) - 1) {");
+        _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+        _meme_list_String_append(&lines, "        exit(1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    char** c_argv = (char**)malloc(sizeof(char*) * ((size_t)argv.len + 1));");
+        _meme_list_String_append(&lines, "    if (!c_argv) { printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "    for (int64_t i = 0; i < argv.len; ++i) {");
+        _meme_list_String_append(&lines, "        size_t slen = strlen(argv.data[i]);");
+        _meme_list_String_append(&lines, "        c_argv[i] = (char*)malloc(slen + 1);");
+        _meme_list_String_append(&lines, "        if (!c_argv[i]) {");
+        _meme_list_String_append(&lines, "            for (int64_t j = 0; j < i; ++j) free(c_argv[j]);");
+        _meme_list_String_append(&lines, "            free(c_argv);");
+        _meme_list_String_append(&lines, "            printf(\"Error: out of memory\\n\");");
+        _meme_list_String_append(&lines, "            exit(1);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        memcpy(c_argv[i], argv.data[i], slen + 1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    c_argv[argv.len] = NULL;");
+        _meme_list_String_append(&lines, "    return c_argv;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline void _meme_free_c_argv(char** c_argv) {");
+        _meme_list_String_append(&lines, "    if (!c_argv) return;");
+        _meme_list_String_append(&lines, "    for (size_t i = 0; c_argv[i] != NULL; ++i) free(c_argv[i]);");
+        _meme_list_String_append(&lines, "    free(c_argv);");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline int _meme_dup_above_stdio(int fd, bool cloexec) {");
+        _meme_list_String_append(&lines, "    if (fd < 0 || fd > STDERR_FILENO) return fd;");
+        _meme_list_String_append(&lines, "    int nfd = fcntl(fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 3);");
+        _meme_list_String_append(&lines, "    int saved = errno;");
+        _meme_list_String_append(&lines, "    close(fd);");
+        _meme_list_String_append(&lines, "    errno = saved;");
+        _meme_list_String_append(&lines, "    return nfd;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline bool _meme_spawn_exec(");
+        _meme_list_String_append(&lines, "    meme_list_String argv,");
+        _meme_list_String_append(&lines, "    bool redirect_stdio,");
+        _meme_list_String_append(&lines, "    int out_pipe[2],");
+        _meme_list_String_append(&lines, "    int err_pipe[2],");
+        _meme_list_String_append(&lines, "    int exec_pipe[2],");
+        _meme_list_String_append(&lines, "    pid_t* out_pid");
+        _meme_list_String_append(&lines, ") {");
+        _meme_list_String_append(&lines, "    char** c_argv = _meme_build_c_argv(argv);");
+        _meme_list_String_append(&lines, "    if (!c_argv) return false;");
+        _meme_list_String_append(&lines, "    if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "        if (pipe(out_pipe) != 0) {");
+        _meme_list_String_append(&lines, "            _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "            return false;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (pipe(err_pipe) != 0) {");
+        _meme_list_String_append(&lines, "            close(out_pipe[0]); close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "            _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "            return false;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (pipe(exec_pipe) != 0) {");
+        _meme_list_String_append(&lines, "        if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "            close(out_pipe[0]); close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "            close(err_pipe[0]); close(err_pipe[1]);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "        return false;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {");
+        _meme_list_String_append(&lines, "        if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "            close(out_pipe[0]); close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "            close(err_pipe[0]); close(err_pipe[1]);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        close(exec_pipe[0]); close(exec_pipe[1]);");
+        _meme_list_String_append(&lines, "        _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "        return false;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    fflush(NULL);");
+        _meme_list_String_append(&lines, "    pid_t pid = fork();");
+        _meme_list_String_append(&lines, "    if (pid < 0) {");
+        _meme_list_String_append(&lines, "        if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "            close(out_pipe[0]); close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "            close(err_pipe[0]); close(err_pipe[1]);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        close(exec_pipe[0]); close(exec_pipe[1]);");
+        _meme_list_String_append(&lines, "        _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "        return false;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (pid == 0) {");
+        _meme_list_String_append(&lines, "        if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "            close(out_pipe[0]);");
+        _meme_list_String_append(&lines, "            close(err_pipe[0]);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        close(exec_pipe[0]);");
+        _meme_list_String_append(&lines, "        if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "            out_pipe[1] = _meme_dup_above_stdio(out_pipe[1], false);");
+        _meme_list_String_append(&lines, "            err_pipe[1] = _meme_dup_above_stdio(err_pipe[1], false);");
+        _meme_list_String_append(&lines, "            exec_pipe[1] = _meme_dup_above_stdio(exec_pipe[1], true);");
+        _meme_list_String_append(&lines, "            if (out_pipe[1] < 0 || err_pipe[1] < 0 || exec_pipe[1] < 0) {");
+        _meme_list_String_append(&lines, "                int dup_err = errno;");
+        _meme_list_String_append(&lines, "                if (exec_pipe[1] >= 0) {");
+        _meme_list_String_append(&lines, "                    ssize_t ign = write(exec_pipe[1], &dup_err, sizeof(dup_err));");
+        _meme_list_String_append(&lines, "                    (void)ign;");
+        _meme_list_String_append(&lines, "                    close(exec_pipe[1]);");
+        _meme_list_String_append(&lines, "                }");
+        _meme_list_String_append(&lines, "                _exit(127);");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            int devnull = open(\"/dev/null\", O_RDONLY);");
+        _meme_list_String_append(&lines, "            if (devnull >= 0) {");
+        _meme_list_String_append(&lines, "                if (devnull != STDIN_FILENO) {");
+        _meme_list_String_append(&lines, "                    while (dup2(devnull, STDIN_FILENO) < 0 && errno == EINTR) {}");
+        _meme_list_String_append(&lines, "                    close(devnull);");
+        _meme_list_String_append(&lines, "                }");
+        _meme_list_String_append(&lines, "            } else {");
+        _meme_list_String_append(&lines, "                close(STDIN_FILENO);");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            while (dup2(out_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}");
+        _meme_list_String_append(&lines, "            while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}");
+        _meme_list_String_append(&lines, "            close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "            close(err_pipe[1]);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        execvp(c_argv[0], c_argv);");
+        _meme_list_String_append(&lines, "        int exec_err = errno;");
+        _meme_list_String_append(&lines, "        size_t woff = 0;");
+        _meme_list_String_append(&lines, "        const char* ep = (const char*)&exec_err;");
+        _meme_list_String_append(&lines, "        while (woff < sizeof(exec_err)) {");
+        _meme_list_String_append(&lines, "            ssize_t w = write(exec_pipe[1], ep + woff, sizeof(exec_err) - woff);");
+        _meme_list_String_append(&lines, "            if (w < 0) { if (errno == EINTR) continue; break; }");
+        _meme_list_String_append(&lines, "            if (w == 0) break;");
+        _meme_list_String_append(&lines, "            woff += (size_t)w;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        close(exec_pipe[1]);");
+        _meme_list_String_append(&lines, "        _exit(127);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (redirect_stdio) {");
+        _meme_list_String_append(&lines, "        close(out_pipe[1]);");
+        _meme_list_String_append(&lines, "        close(err_pipe[1]);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    close(exec_pipe[1]);");
+        _meme_list_String_append(&lines, "    _meme_free_c_argv(c_argv);");
+        _meme_list_String_append(&lines, "    *out_pid = pid;");
+        _meme_list_String_append(&lines, "    return true;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline bool _meme_finish_exec(pid_t pid, int exec_read_fd, int64_t* out_exit_code) {");
+        _meme_list_String_append(&lines, "    int child_exec_errno = 0;");
+        _meme_list_String_append(&lines, "    size_t exec_bytes = 0;");
+        _meme_list_String_append(&lines, "    char* ep_dst = (char*)&child_exec_errno;");
+        _meme_list_String_append(&lines, "    while (exec_bytes < sizeof(child_exec_errno)) {");
+        _meme_list_String_append(&lines, "        ssize_t er = read(exec_read_fd, ep_dst + exec_bytes, sizeof(child_exec_errno) - exec_bytes);");
+        _meme_list_String_append(&lines, "        if (er < 0) { if (errno == EINTR) continue; break; }");
+        _meme_list_String_append(&lines, "        if (er == 0) break;");
+        _meme_list_String_append(&lines, "        exec_bytes += (size_t)er;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    close(exec_read_fd);");
+        _meme_list_String_append(&lines, "    int status = 0;");
+        _meme_list_String_append(&lines, "    pid_t wp;");
+        _meme_list_String_append(&lines, "    do { wp = waitpid(pid, &status, 0); } while (wp < 0 && errno == EINTR);");
+        _meme_list_String_append(&lines, "    if (exec_bytes > 0 || wp < 0) return false;");
+        _meme_list_String_append(&lines, "    int64_t exit_code = 1;");
+        _meme_list_String_append(&lines, "    if (WIFEXITED(status)) exit_code = (int64_t)WEXITSTATUS(status);");
+        _meme_list_String_append(&lines, "    else if (WIFSIGNALED(status)) exit_code = 128LL + (int64_t)WTERMSIG(status);");
+        _meme_list_String_append(&lines, "    *out_exit_code = exit_code;");
+        _meme_list_String_append(&lines, "    return true;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_cmd) {
+        _meme_list_String_append(&lines, "static inline void _meme_abort_run_command_oom(");
+        _meme_list_String_append(&lines, "    pid_t pid, char* out_buf, char* err_buf, int out_fd, int err_fd, int exec_fd");
+        _meme_list_String_append(&lines, ") {");
+        _meme_list_String_append(&lines, "    free(out_buf);");
+        _meme_list_String_append(&lines, "    free(err_buf);");
+        _meme_list_String_append(&lines, "    if (out_fd >= 0) close(out_fd);");
+        _meme_list_String_append(&lines, "    if (err_fd >= 0) close(err_fd);");
+        _meme_list_String_append(&lines, "    if (exec_fd >= 0) close(exec_fd);");
+        _meme_list_String_append(&lines, "    kill(pid, SIGKILL);");
+        _meme_list_String_append(&lines, "    int st_oom = 0;");
+        _meme_list_String_append(&lines, "    while (waitpid(pid, &st_oom, 0) < 0 && errno == EINTR) {}");
+        _meme_list_String_append(&lines, "    printf(\"Error: out of memory\\n\");");
+        _meme_list_String_append(&lines, "    exit(1);");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline meme_opt_ProcessResult _meme_run_command(meme_list_String argv) {");
+        _meme_list_String_append(&lines, "    int out_pipe[2], err_pipe[2], exec_pipe[2];");
+        _meme_list_String_append(&lines, "    pid_t pid = -1;");
+        _meme_list_String_append(&lines, "    if (!_meme_spawn_exec(argv, true, out_pipe, err_pipe, exec_pipe, &pid)) {");
+        _meme_list_String_append(&lines, "        return (meme_opt_ProcessResult){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    size_t out_cap = 256, out_len = 0;");
+        _meme_list_String_append(&lines, "    char* out_buf = (char*)malloc(out_cap);");
+        _meme_list_String_append(&lines, "    size_t err_cap = 256, err_len = 0;");
+        _meme_list_String_append(&lines, "    char* err_buf = (char*)malloc(err_cap);");
+        _meme_list_String_append(&lines, "    if (!out_buf || !err_buf) {");
+        _meme_list_String_append(&lines, "        _meme_abort_run_command_oom(pid, out_buf, err_buf, out_pipe[0], err_pipe[0], exec_pipe[0]);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    struct pollfd pfds[2];");
+        _meme_list_String_append(&lines, "    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN; pfds[0].revents = 0;");
+        _meme_list_String_append(&lines, "    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;");
+        _meme_list_String_append(&lines, "    int open_count = 2;");
+        _meme_list_String_append(&lines, "    while (open_count > 0) {");
+        _meme_list_String_append(&lines, "        int pr = poll(pfds, 2, -1);");
+        _meme_list_String_append(&lines, "        if (pr < 0) {");
+        _meme_list_String_append(&lines, "            if (errno == EINTR) continue;");
+        _meme_list_String_append(&lines, "            break;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        for (int k = 0; k < 2; ++k) {");
+        _meme_list_String_append(&lines, "            if (pfds[k].fd < 0) continue;");
+        _meme_list_String_append(&lines, "            if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {");
+        _meme_list_String_append(&lines, "                char tmp[8192];");
+        _meme_list_String_append(&lines, "                ssize_t nr;");
+        _meme_list_String_append(&lines, "                do { nr = read(pfds[k].fd, tmp, sizeof(tmp)); } while (nr < 0 && errno == EINTR);");
+        _meme_list_String_append(&lines, "                if (nr > 0) {");
+        _meme_list_String_append(&lines, "                    size_t chunk = (size_t)nr;");
+        _meme_list_String_append(&lines, "                    char** db = (k == 0) ? &out_buf : &err_buf;");
+        _meme_list_String_append(&lines, "                    size_t* dl = (k == 0) ? &out_len : &err_len;");
+        _meme_list_String_append(&lines, "                    size_t* dc = (k == 0) ? &out_cap : &err_cap;");
+        _meme_list_String_append(&lines, "                    if (chunk > SIZE_MAX - 1 - *dl) {");
+        _meme_list_String_append(&lines, "                        _meme_abort_run_command_oom(pid, out_buf, err_buf, pfds[0].fd, pfds[1].fd, exec_pipe[0]);");
+        _meme_list_String_append(&lines, "                    }");
+        _meme_list_String_append(&lines, "                    if (*dl + chunk + 1 > *dc) {");
+        _meme_list_String_append(&lines, "                        size_t ncap = *dc;");
+        _meme_list_String_append(&lines, "                        while (ncap < *dl + chunk + 1) {");
+        _meme_list_String_append(&lines, "                            if (ncap > SIZE_MAX / 2) { ncap = *dl + chunk + 1; break; }");
+        _meme_list_String_append(&lines, "                            ncap *= 2;");
+        _meme_list_String_append(&lines, "                        }");
+        _meme_list_String_append(&lines, "                        char* nb = (char*)realloc(*db, ncap);");
+        _meme_list_String_append(&lines, "                        if (!nb) {");
+        _meme_list_String_append(&lines, "                            _meme_abort_run_command_oom(pid, out_buf, err_buf, pfds[0].fd, pfds[1].fd, exec_pipe[0]);");
+        _meme_list_String_append(&lines, "                        }");
+        _meme_list_String_append(&lines, "                        *db = nb;");
+        _meme_list_String_append(&lines, "                        *dc = ncap;");
+        _meme_list_String_append(&lines, "                    }");
+        _meme_list_String_append(&lines, "                    memcpy(*db + *dl, tmp, chunk);");
+        _meme_list_String_append(&lines, "                    *dl += chunk;");
+        _meme_list_String_append(&lines, "                } else {");
+        _meme_list_String_append(&lines, "                    close(pfds[k].fd);");
+        _meme_list_String_append(&lines, "                    pfds[k].fd = -1;");
+        _meme_list_String_append(&lines, "                    open_count--;");
+        _meme_list_String_append(&lines, "                }");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (pfds[0].fd >= 0) close(pfds[0].fd);");
+        _meme_list_String_append(&lines, "    if (pfds[1].fd >= 0) close(pfds[1].fd);");
+        _meme_list_String_append(&lines, "    int64_t exit_code = 1;");
+        _meme_list_String_append(&lines, "    if (!_meme_finish_exec(pid, exec_pipe[0], &exit_code)) {");
+        _meme_list_String_append(&lines, "        free(out_buf);");
+        _meme_list_String_append(&lines, "        free(err_buf);");
+        _meme_list_String_append(&lines, "        return (meme_opt_ProcessResult){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    out_buf[out_len] = '\\0';");
+        _meme_list_String_append(&lines, "    err_buf[err_len] = '\\0';");
+        _meme_list_String_append(&lines, "    ProcessResult* pr = (ProcessResult*)malloc(sizeof(ProcessResult));");
+        _meme_list_String_append(&lines, "    if (!pr) {");
+        _meme_list_String_append(&lines, "        free(out_buf); free(err_buf);");
+        _meme_list_String_append(&lines, "        printf(\"Error: out of memory\\n\");");
+        _meme_list_String_append(&lines, "        exit(1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    pr->exit_code = exit_code;");
+        _meme_list_String_append(&lines, "    pr->meme_stdout = out_buf;");
+        _meme_list_String_append(&lines, "    pr->meme_stderr = err_buf;");
+        _meme_list_String_append(&lines, "    return (meme_opt_ProcessResult){ .present = true, .value = pr };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_inter) {
+        _meme_list_String_append(&lines, "static inline meme_opt_Int _meme_run_interactive(meme_list_String argv) {");
+        _meme_list_String_append(&lines, "    int exec_pipe[2];");
+        _meme_list_String_append(&lines, "    pid_t pid = -1;");
+        _meme_list_String_append(&lines, "    if (!_meme_spawn_exec(argv, false, NULL, NULL, exec_pipe, &pid)) {");
+        _meme_list_String_append(&lines, "        return (meme_opt_Int){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    int64_t exit_code = 1;");
+        _meme_list_String_append(&lines, "    if (!_meme_finish_exec(pid, exec_pipe[0], &exit_code)) {");
+        _meme_list_String_append(&lines, "        return (meme_opt_Int){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    return (meme_opt_Int){ .present = true, .value = exit_code };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_cur_dir) {
+        _meme_list_String_append(&lines, "static inline const char* _meme_current_dir(void) {");
+        _meme_list_String_append(&lines, "    size_t cap = 256;");
+        _meme_list_String_append(&lines, "    for (;;) {");
+        _meme_list_String_append(&lines, "        char* buf = (char*)malloc(cap);");
+        _meme_list_String_append(&lines, "        if (!buf) { printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "        if (getcwd(buf, cap) != NULL) return buf;");
+        _meme_list_String_append(&lines, "        int err = errno;");
+        _meme_list_String_append(&lines, "        free(buf);");
+        _meme_list_String_append(&lines, "        if (err != ERANGE || cap > SIZE_MAX / 2) {");
+        _meme_list_String_append(&lines, "            printf(\"Error getting current directory\\n\");");
+        _meme_list_String_append(&lines, "            exit(1);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        cap *= 2;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_chg_dir) {
+        _meme_list_String_append(&lines, "static inline bool _meme_try_change_dir(const char* path) {");
+        _meme_list_String_append(&lines, "    if (!path) return false;");
+        _meme_list_String_append(&lines, "    const char* p = _meme_trim(path);");
+        _meme_list_String_append(&lines, "    if (!p || p[0] == '\\0') return false;");
+        _meme_list_String_append(&lines, "    return chdir(p) == 0;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline void _meme_change_dir(const char* path) {");
+        _meme_list_String_append(&lines, "    if (!_meme_try_change_dir(path)) {");
+        _meme_list_String_append(&lines, "        printf(\"Error changing directory: %s\\n\", path ? path : \"\");");
+        _meme_list_String_append(&lines, "        exit(1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_set_env) {
+        _meme_list_String_append(&lines, "static inline void _meme_set_env_var(const char* name, const char* val) {");
+        _meme_list_String_append(&lines, "    if (!name || name[0] == '\\0' || strchr(name, '=') != NULL) {");
+        _meme_list_String_append(&lines, "        printf(\"Error setting environment variable: %s\\n\", name ? name : \"\");");
+        _meme_list_String_append(&lines, "        exit(1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (setenv(name, val ? val : \"\", 1) != 0) {");
+        _meme_list_String_append(&lines, "        printf(\"Error setting environment variable: %s\\n\", name);");
+        _meme_list_String_append(&lines, "        exit(1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if ((use_rl_opt || use_input)) {
+        _meme_list_String_append(&lines, "static inline meme_opt_String _meme_read_line_opt(const char* prompt) {");
+        _meme_list_String_append(&lines, "    const char* q = getenv(\"MEME_QUIET_PROMPTS\");");
+        _meme_list_String_append(&lines, "    bool quiet = false;");
+        _meme_list_String_append(&lines, "    if (q) {");
+        _meme_list_String_append(&lines, "        if (strcmp(q, \"1\") == 0 || _meme_strcasecmp(q, \"true\") == 0 || _meme_strcasecmp(q, \"yes\") == 0) quiet = true;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (prompt && prompt[0] != '\\0' && !quiet) {");
+        _meme_list_String_append(&lines, "        printf(\"%s\", prompt);");
+        _meme_list_String_append(&lines, "        fflush(stdout);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    size_t cap = 128;");
+        _meme_list_String_append(&lines, "    size_t len = 0;");
+        _meme_list_String_append(&lines, "    char* buf = (char*)malloc(cap);");
+        _meme_list_String_append(&lines, "    if (!buf) { printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "    for (;;) {");
+        _meme_list_String_append(&lines, "        char ch = '\\0';");
+        _meme_list_String_append(&lines, "        ssize_t n = read(STDIN_FILENO, &ch, 1);");
+        _meme_list_String_append(&lines, "        if (n < 0) {");
+        _meme_list_String_append(&lines, "            if (errno == EINTR) continue;");
+        _meme_list_String_append(&lines, "            break;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (n == 0) break;");
+        _meme_list_String_append(&lines, "        if (len + 2 > cap) {");
+        _meme_list_String_append(&lines, "            if (cap > SIZE_MAX / 2) { free(buf); printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "            cap *= 2;");
+        _meme_list_String_append(&lines, "            char* nb = (char*)realloc(buf, cap);");
+        _meme_list_String_append(&lines, "            if (!nb) { free(buf); printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "            buf = nb;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        buf[len++] = ch;");
+        _meme_list_String_append(&lines, "        if (ch == '\\n') break;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (len == 0) {");
+        _meme_list_String_append(&lines, "        free(buf);");
+        _meme_list_String_append(&lines, "        return (meme_opt_String){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (len > 0 && buf[len - 1] == '\\n') len--;");
+        _meme_list_String_append(&lines, "    if (len > 0 && buf[len - 1] == '\\r') len--;");
+        _meme_list_String_append(&lines, "    buf[len] = '\\0';");
+        _meme_list_String_append(&lines, "    return (meme_opt_String){ .present = true, .value = buf };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_input) {
+        _meme_list_String_append(&lines, "static inline const char* _meme_read_line(const char* prompt) {");
+        _meme_list_String_append(&lines, "    meme_opt_String o = _meme_read_line_opt(prompt);");
+        _meme_list_String_append(&lines, "    if (!o.present) return \"\";");
+        _meme_list_String_append(&lines, "    return o.value;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
     return lines;
 }
 
