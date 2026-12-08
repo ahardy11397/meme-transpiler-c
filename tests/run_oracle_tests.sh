@@ -602,6 +602,150 @@ else
     failed=$((failed + 1))
 fi
 
+cat > "$TMP_DIR/track1_cow.meme" <<'EOF'
+record Holder:
+    rows: List<List<Int>>
+
+function mutate_param(xs: List<List<Int>>, opt_r: Optional<List<Int>>) -> Int:
+    append [7, 8] to xs
+    define u: List<Int> as (opt_r or else [0])
+    append 99 to u
+    return length of xs + length of u
+
+define row: List<Int> as [1, 2]
+define grid: List<List<Int>> as empty List<List<Int>>
+append row to grid
+append 3 to row
+
+define h: Holder as Holder(rows=grid)
+define extracted: List<List<Int>> as h.rows
+append [4, 5] to extracted
+set h.rows to empty List<List<Int>>
+
+define mp: Map<String, List<Int>> as {"a": row}
+define got_m: List<Int> as mp["a"]
+append 6 to got_m
+for each k in mp:
+    define fv: List<Int> as mp[k]
+    append 10 to fv
+
+define o_list: Optional<List<Int>> as optional row
+define ret_n: Int as mutate_param(grid, o_list)
+set grid[0] to row
+set grid to empty List<List<Int>>
+
+print row
+print h.rows
+print extracted
+print mp["a"]
+print value of o_list
+print ret_n
+print length of grid
+EOF
+run_oracle_case "track1_cow_parity" "$TMP_DIR/track1_cow.meme"
+echo -n "Running Track 1 CoW ASan/UBSan test ... "
+"$TRANSPILER_BIN" transpile "$TMP_DIR/track1_cow.meme" -o "$TMP_DIR/track1_cow.c"
+if gcc -std=c11 -O1 -g -fsanitize=address,undefined "$TMP_DIR/track1_cow.c" -lm -o "$TMP_DIR/track1_cow_asan" && ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/track1_cow_asan" > "$TMP_DIR/track1_cow_asan.out"; then
+    if diff -u "$TMP_DIR/a.out" "$TMP_DIR/track1_cow_asan.out"; then
+        echo "PASS"
+        passed=$((passed + 1))
+    else
+        echo "FAILED (ASan output diff)"
+        failed=$((failed + 1))
+    fi
+else
+    echo "FAILED (ASan/UBSan build or run)"
+    failed=$((failed + 1))
+fi
+
+cat > "$TMP_DIR/track1_json_nested.meme" <<'EOF'
+record Payload:
+    scores: Map<String, Float>
+    tags: Optional<List<String>>
+    missing_tags: Optional<List<String>>
+    buckets: Map<Int, List<String>>
+
+write file "nested.json" with "{\"scores\":{\"alpha\":1.5,\"beta\":2.25},\"tags\":[\"one\",\"two\"],\"missing_tags\":null,\"buckets\":{\"7\":[\"x\",\"y\"]}}"
+define p: Payload as read json record Payload from file "nested.json" or else Payload(scores={"z":0.0}, tags=nothing, missing_tags=nothing, buckets={0:["z"]})
+print p.scores["alpha"]
+print p.scores["beta"]
+if p.tags is not nothing:
+    print value of p.tags
+print p.missing_tags is nothing
+print p.buckets[7]
+EOF
+run_oracle_case "track1_json_nested_record" "$TMP_DIR/track1_json_nested.meme"
+
+echo -n "Running Track 1 move/rename symlink source rejection test ... "
+mkdir -p "$TMP_DIR/track1_mv_sym"
+printf 'real\n' > "$TMP_DIR/track1_mv_sym/real.txt"
+ln -sf "$TMP_DIR/track1_mv_sym/real.txt" "$TMP_DIR/track1_mv_sym/link.txt"
+cat > "$TMP_DIR/track1_mv_sym/prog.meme" <<'EOF'
+move file "link.txt" to "moved.txt"
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/track1_mv_sym/prog.meme" -o "$TMP_DIR/track1_mv_sym/prog.c"
+gcc -std=c11 -O2 "$TMP_DIR/track1_mv_sym/prog.c" -lm -o "$TMP_DIR/track1_mv_sym/prog"
+set +e
+(cd "$TMP_DIR/track1_mv_sym" && ./prog) >/dev/null 2>"$TMP_DIR/track1_mv_sym/err.txt"
+mv_sym_rc=$?
+set -e
+if [ "$mv_sym_rc" -ne 0 ] && [ ! -e "$TMP_DIR/track1_mv_sym/moved.txt" ] && [ -e "$TMP_DIR/track1_mv_sym/real.txt" ]; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED (rc=$mv_sym_rc)"
+    cat "$TMP_DIR/track1_mv_sym/err.txt"
+    failed=$((failed + 1))
+fi
+
+cat > "$TMP_DIR/track1_syntax_fixes.meme" <<'EOF'
+define s: String as read line
+define n: Int as read Int with prompt "Enter: "
+define xs: List<Int> as [10, 20, 30]
+remove item 0 from xs
+print s
+print n
+print xs
+EOF
+run_oracle_case_stdin "track1_syntax_fixes" "$TMP_DIR/track1_syntax_fixes.meme" "hello-world\n42\n"
+
+echo -n "Running Track 1 native set-empty-list test ... "
+cat > "$TMP_DIR/track1_set_empty.meme" <<'EOF'
+define xs: List<String> as ["aa", "bb"]
+set xs to []
+print length of xs
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/track1_set_empty.meme" -o "$TMP_DIR/track1_set_empty.c"
+if gcc -std=c11 -O2 "$TMP_DIR/track1_set_empty.c" -lm -o "$TMP_DIR/track1_set_empty" && [ "$("$TMP_DIR/track1_set_empty")" = "0" ]; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Track 1 driver flags + sha256 + libm build test ... "
+cat > "$TMP_DIR/track1_driver.meme" <<'EOF'
+define h: String as sha256 of "abc"
+define r: String as format 1.25 with 2 decimals
+print h
+print r
+EOF
+if MEMELANG_CFLAGS="-std=c11 -O2 -Wl,--as-needed" "$REPO_DIR/dist/memelang" build "$TMP_DIR/track1_driver.meme" -o "$TMP_DIR/track1_driver_bin"; then
+    drv_out=$("$TMP_DIR/track1_driver_bin")
+    exp_out=$(printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n1.25')
+    if [ "$drv_out" = "$exp_out" ]; then
+        echo "PASS"
+        passed=$((passed + 1))
+    else
+        echo "FAILED (unexpected output: $drv_out)"
+        failed=$((failed + 1))
+    fi
+else
+    echo "FAILED (driver build failed)"
+    failed=$((failed + 1))
+fi
+
 echo ""
 echo "=== Summary ==="
 echo "Total passed: $passed"

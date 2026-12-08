@@ -717,9 +717,17 @@ function parse_primary_or_prefix(tokens: List<Token>, cur_pos: Int, end_pos: Int
                             set next_pos to type_end
                         set handled to true
             else if cur_pos + 1 < end_pos:
-                define type_val: String as tokens[cur_pos + 1].value
-                set prim_node to make_leaf("builtin", "read " + type_val, tok.line)
-                set next_pos to cur_pos + 2
+                define raw_type_val: String as tokens[cur_pos + 1].value
+                define type_val: String as raw_type_val
+                if raw_type_val == "line":
+                    set type_val to "String"
+                define r_next: Int as cur_pos + 2
+                define r_children: List<Node> as empty List<Node>
+                if r_next + 2 < end_pos and tokens[r_next].kind != "string" and tokens[r_next].value == "with" and tokens[r_next + 1].kind != "string" and tokens[r_next + 1].value == "prompt" and tokens[r_next + 2].kind == "string":
+                    append make_leaf("string", tokens[r_next + 2].value, tok.line) to r_children
+                    set r_next to r_next + 3
+                set prim_node to make_block("builtin", "read " + type_val, tok.line, r_children)
+                set next_pos to r_next
                 set handled to true
         else if tok.value == "split" and (cur_pos + 1 >= end_pos or tokens[cur_pos + 1].value != "("):
             define by_pos: Int as -1

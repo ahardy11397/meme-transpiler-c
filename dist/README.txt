@@ -7,7 +7,7 @@ That's it. Write programs as plain English in .meme files.
 
   print "hello, world"
 
-  for i in 1 to 10:
+  for i from 1 to 10:
       if i % 15 == 0:
           print "FizzBuzz"
       ...

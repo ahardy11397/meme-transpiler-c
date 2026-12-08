@@ -84,6 +84,7 @@ static inline void _meme_sb_append_char(_MemeSB* sb, char c) {
 static inline const char* _meme_fmt_bool(bool v) { return v ? "true" : "false"; }
 static inline const char* _meme_fmt_int(int64_t v) {
     char* buf = (char*)malloc(32);
+    if (!buf) { printf("Error: out of memory\n"); exit(1); }
     snprintf(buf, 32, "%lld", (long long)v);
     return buf;
 }
@@ -92,10 +93,12 @@ static inline const char* _meme_fmt_float(double v) {
     if (isinf(v)) return v < 0 ? "-inf" : "inf";
     if (isfinite(v) && trunc(v) == v && v >= -9007199254740992.0 && v <= 9007199254740992.0) {
         char* buf = (char*)malloc(32);
+        if (!buf) { printf("Error: out of memory\n"); exit(1); }
         snprintf(buf, 32, "%lld", (long long)v);
         return buf;
     }
     char* buf = (char*)malloc(64);
+    if (!buf) { printf("Error: out of memory\n"); exit(1); }
     snprintf(buf, 64, "%.6g", v);
     return buf;
 }
@@ -106,6 +109,7 @@ static inline char* _meme_format_float(double v, int64_t n) {
         double r = floor(mag + 0.5);
         if (r == 0.0) neg = false;
         char* buf = (char*)malloc(64);
+        if (!buf) { printf("Error: out of memory\n"); exit(1); }
         if (neg) snprintf(buf, 64, "-%.0f", r);
         else snprintf(buf, 64, "%.0f", r);
         return buf;
@@ -116,6 +120,7 @@ static inline char* _meme_format_float(double v, int64_t n) {
     uint64_t frac_part = (uint64_t)(rounded_total - int_part * factor + 0.5);
     if (int_part == 0.0 && frac_part == 0) neg = false;
     char* buf = (char*)malloc(128);
+    if (!buf) { printf("Error: out of memory\n"); exit(1); }
     if (neg) snprintf(buf, 128, "-%.0f.%0*llu", int_part, (int)n, (unsigned long long)frac_part);
     else snprintf(buf, 128, "%.0f.%0*llu", int_part, (int)n, (unsigned long long)frac_part);
     return buf;
@@ -133,7 +138,9 @@ static inline const char* _meme_str_concat(const char* a, const char* b) {
     if (!b) b = "";
     size_t la = strlen(a);
     size_t lb = strlen(b);
+    if (la > SIZE_MAX - 1 || lb > SIZE_MAX - 1 - la) { printf("Error: out of memory\n"); exit(1); }
     char* res = (char*)malloc(la + lb + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     memcpy(res, a, la);
     memcpy(res + la, b, lb);
     res[la + lb] = '\0';
@@ -166,6 +173,7 @@ static inline const char* _meme_str_slice(const char* s, int64_t start, int64_t 
     if (!s || start < 0) start = 0;
     if (end <= start) {
         char* empty = (char*)malloc(1);
+        if (!empty) { printf("Error: out of memory\n"); exit(1); }
         empty[0] = '\0';
         return empty;
     }
@@ -183,11 +191,13 @@ static inline const char* _meme_str_slice(const char* s, int64_t start, int64_t 
     }
     if (byte_start >= slen || byte_end <= byte_start) {
         char* empty = (char*)malloc(1);
+        if (!empty) { printf("Error: out of memory\n"); exit(1); }
         empty[0] = '\0';
         return empty;
     }
     size_t len = byte_end - byte_start;
     char* res = (char*)malloc(len + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     memcpy(res, s + byte_start, len);
     res[len] = '\0';
     return res;
@@ -312,7 +322,9 @@ static inline const char* _meme_character_of(int64_t cp) {
 static inline const char* _meme_str_upper(const char* s) {
     if (!s) return "";
     size_t len = strlen(s);
+    if (len == SIZE_MAX) { printf("Error: out of memory\n"); exit(1); }
     char* res = (char*)malloc(len + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     for (size_t i = 0; i < len; ++i) res[i] = (char)toupper((unsigned char)s[i]);
     res[len] = '\0';
     return res;
@@ -320,7 +332,9 @@ static inline const char* _meme_str_upper(const char* s) {
 static inline const char* _meme_str_lower(const char* s) {
     if (!s) return "";
     size_t len = strlen(s);
+    if (len == SIZE_MAX) { printf("Error: out of memory\n"); exit(1); }
     char* res = (char*)malloc(len + 1);
+    if (!res) { printf("Error: out of memory\n"); exit(1); }
     for (size_t i = 0; i < len; ++i) res[i] = (char)tolower((unsigned char)s[i]);
     res[len] = '\0';
     return res;
@@ -563,8 +577,11 @@ static inline void _meme_write_file(const char* path, const char* content) {
     if (dir_len > 0) memcpy(tmp_path, p, dir_len);
     memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
     int fd = mkstemp(tmp_path);
-    if (fd >= 0 && fchmod(fd, 0644) != 0) {
-        close(fd); unlink(tmp_path); fd = -1;
+    if (fd >= 0) {
+        mode_t _m = umask(0); umask(_m);
+        if (fchmod(fd, 0666 & ~_m) != 0) {
+            close(fd); unlink(tmp_path); fd = -1;
+        }
     }
     if (fd < 0) {
         free(tmp_path);
@@ -693,8 +710,11 @@ static inline void _meme_copy_file_raw(const char* rsrc, const char* dst, const 
     if (dir_len > 0) memcpy(tmp_path, p, dir_len);
     memcpy(tmp_path + dir_len, ".meme_tmp_XXXXXX", 17);
     int fd = mkstemp(tmp_path);
-    if (fd >= 0 && fchmod(fd, 0644) != 0) {
-        close(fd); unlink(tmp_path); fd = -1;
+    if (fd >= 0) {
+        mode_t _m = umask(0); umask(_m);
+        if (fchmod(fd, 0666 & ~_m) != 0) {
+            close(fd); unlink(tmp_path); fd = -1;
+        }
     }
     if (fd < 0) {
         free(tmp_path); fclose(fin);
@@ -740,12 +760,13 @@ static inline void _meme_copy_file(const char* src, const char* dst) {
 }
 static inline void _meme_move_file(const char* src, const char* dst) {
     const char* rsrc = _meme_trim(src);
-    if (!rsrc || rsrc[0] == '\0' || _meme_has_symlink_ancestor(rsrc)) {
+    size_t rlen = strlen(rsrc);
+    if (!rsrc || rsrc[0] == '\0' || rsrc[rlen - 1] == '/' || _meme_has_symlink_ancestor(rsrc)) {
         printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
     struct stat st;
-    if (stat(rsrc, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (lstat(rsrc, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
         printf("Error moving file: %s\n", src ? src : "");
         exit(1);
     }
@@ -770,12 +791,13 @@ static inline void _meme_move_file(const char* src, const char* dst) {
 }
 static inline void _meme_rename_file(const char* path, const char* new_name) {
     const char* p = _meme_trim(path);
-    if (!p || p[0] == '\0' || _meme_has_symlink_ancestor(p)) {
+    size_t plen = strlen(p);
+    if (!p || p[0] == '\0' || p[plen - 1] == '/' || _meme_has_symlink_ancestor(p)) {
         printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
     struct stat st;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (lstat(p, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
         printf("Error renaming file: %s\n", path ? path : "");
         exit(1);
     }
@@ -956,8 +978,9 @@ static inline uint64_t _meme_rand64(void) {
 }
 static inline int64_t _meme_rand_int(int64_t lo, int64_t hi) {
     if (hi <= lo) return lo;
-    uint64_t range = (uint64_t)(hi - lo + 1);
-    return lo + (int64_t)(_meme_rand64() % range);
+    uint64_t diff = (uint64_t)hi - (uint64_t)lo;
+    if (diff == UINT64_MAX) return (int64_t)_meme_rand64();
+    return (int64_t)((uint64_t)lo + (_meme_rand64() % (diff + 1)));
 }
 
 typedef enum { _MEME_JSON_STR, _MEME_JSON_BOOL, _MEME_JSON_NUM } _MemeJsonKind;
@@ -966,7 +989,7 @@ typedef struct {
     char* s;
     bool b;
 } _MemeJsonTok;
-[[noreturn]] static inline void _meme_json_fail(const char* msg) {
+_Noreturn static inline void _meme_json_fail(const char* msg) {
     fprintf(stderr, "Error reading JSON file: %s\n", msg);
     exit(1);
 }
@@ -1434,14 +1457,16 @@ static inline meme_list_Int _meme_list_Int_new(void) {
     return l;
 }
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items) {
+    if (count < 0) { printf("Error: out of memory\n"); exit(1); }
     meme_list_Int l;
     l.len = count;
     l.cap = count > 0 ? count : 4;
-    l.data = (int64_t*)malloc(sizeof(int64_t) * l.cap);
+    if ((uint64_t)l.cap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+    l.data = (int64_t*)malloc(sizeof(int64_t) * (size_t)l.cap);
     l.rc = (int64_t*)malloc(sizeof(int64_t));
     if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
     *l.rc = 1;
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(int64_t) * count); }
+    if (count > 0 && items) { memcpy(l.data, items, sizeof(int64_t) * (size_t)count); }
     return l;
 }
 static inline meme_list_Int _meme_list_Int_copy(meme_list_Int l) {
@@ -1452,11 +1477,12 @@ static inline void _meme_list_Int_detach(meme_list_Int* l) {
     if (l->rc && *l->rc > 1) {
         (*l->rc)--;
         int64_t new_cap = l->len > 0 ? l->len : 4;
-        int64_t* nd = (int64_t*)malloc(sizeof(int64_t) * new_cap);
+        if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { printf("Error: out of memory\n"); exit(1); }
+        int64_t* nd = (int64_t*)malloc(sizeof(int64_t) * (size_t)new_cap);
         int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
         if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
         *nrc = 1;
-        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(int64_t) * l->len); }
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(int64_t) * (size_t)l->len); }
         l->data = nd;
         l->cap = new_cap;
         l->rc = nrc;
@@ -1585,14 +1611,16 @@ static inline meme_list_Float _meme_list_Float_new(void) {
     return l;
 }
 static inline meme_list_Float _meme_list_Float_create(int64_t count, double const* items) {
+    if (count < 0) { printf("Error: out of memory\n"); exit(1); }
     meme_list_Float l;
     l.len = count;
     l.cap = count > 0 ? count : 4;
-    l.data = (double*)malloc(sizeof(double) * l.cap);
+    if ((uint64_t)l.cap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+    l.data = (double*)malloc(sizeof(double) * (size_t)l.cap);
     l.rc = (int64_t*)malloc(sizeof(int64_t));
     if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
     *l.rc = 1;
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(double) * count); }
+    if (count > 0 && items) { memcpy(l.data, items, sizeof(double) * (size_t)count); }
     return l;
 }
 static inline meme_list_Float _meme_list_Float_copy(meme_list_Float l) {
@@ -1603,11 +1631,12 @@ static inline void _meme_list_Float_detach(meme_list_Float* l) {
     if (l->rc && *l->rc > 1) {
         (*l->rc)--;
         int64_t new_cap = l->len > 0 ? l->len : 4;
-        double* nd = (double*)malloc(sizeof(double) * new_cap);
+        if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(double))) { printf("Error: out of memory\n"); exit(1); }
+        double* nd = (double*)malloc(sizeof(double) * (size_t)new_cap);
         int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
         if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
         *nrc = 1;
-        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(double) * l->len); }
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(double) * (size_t)l->len); }
         l->data = nd;
         l->cap = new_cap;
         l->rc = nrc;
@@ -1736,14 +1765,16 @@ static inline meme_list_String _meme_list_String_new(void) {
     return l;
 }
 static inline meme_list_String _meme_list_String_create(int64_t count, const char* const* items) {
+    if (count < 0) { printf("Error: out of memory\n"); exit(1); }
     meme_list_String l;
     l.len = count;
     l.cap = count > 0 ? count : 4;
-    l.data = (const char**)malloc(sizeof(const char*) * l.cap);
+    if ((uint64_t)l.cap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+    l.data = (const char**)malloc(sizeof(const char*) * (size_t)l.cap);
     l.rc = (int64_t*)malloc(sizeof(int64_t));
     if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
     *l.rc = 1;
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(const char*) * count); }
+    if (count > 0 && items) { memcpy(l.data, items, sizeof(const char*) * (size_t)count); }
     return l;
 }
 static inline meme_list_String _meme_list_String_copy(meme_list_String l) {
@@ -1754,11 +1785,12 @@ static inline void _meme_list_String_detach(meme_list_String* l) {
     if (l->rc && *l->rc > 1) {
         (*l->rc)--;
         int64_t new_cap = l->len > 0 ? l->len : 4;
-        const char** nd = (const char**)malloc(sizeof(const char*) * new_cap);
+        if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(const char*))) { printf("Error: out of memory\n"); exit(1); }
+        const char** nd = (const char**)malloc(sizeof(const char*) * (size_t)new_cap);
         int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
         if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
         *nrc = 1;
-        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(const char*) * l->len); }
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(const char*) * (size_t)l->len); }
         l->data = nd;
         l->cap = new_cap;
         l->rc = nrc;
@@ -1887,14 +1919,16 @@ static inline meme_list_Bool _meme_list_Bool_new(void) {
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_create(int64_t count, bool const* items) {
+    if (count < 0) { printf("Error: out of memory\n"); exit(1); }
     meme_list_Bool l;
     l.len = count;
     l.cap = count > 0 ? count : 4;
-    l.data = (bool*)malloc(sizeof(bool) * l.cap);
+    if ((uint64_t)l.cap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+    l.data = (bool*)malloc(sizeof(bool) * (size_t)l.cap);
     l.rc = (int64_t*)malloc(sizeof(int64_t));
     if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
     *l.rc = 1;
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(bool) * count); }
+    if (count > 0 && items) { memcpy(l.data, items, sizeof(bool) * (size_t)count); }
     return l;
 }
 static inline meme_list_Bool _meme_list_Bool_copy(meme_list_Bool l) {
@@ -1905,11 +1939,12 @@ static inline void _meme_list_Bool_detach(meme_list_Bool* l) {
     if (l->rc && *l->rc > 1) {
         (*l->rc)--;
         int64_t new_cap = l->len > 0 ? l->len : 4;
-        bool* nd = (bool*)malloc(sizeof(bool) * new_cap);
+        if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(bool))) { printf("Error: out of memory\n"); exit(1); }
+        bool* nd = (bool*)malloc(sizeof(bool) * (size_t)new_cap);
         int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
         if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
         *nrc = 1;
-        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(bool) * l->len); }
+        if (l->len > 0 && l->data) { memcpy(nd, l->data, sizeof(bool) * (size_t)l->len); }
         l->data = nd;
         l->cap = new_cap;
         l->rc = nrc;
@@ -2062,7 +2097,7 @@ static inline bool _meme_opt_String_eq(meme_opt_String a, meme_opt_String b) {
 }
 static inline meme_opt_List_String _meme_opt_List_String_some(meme_list_String val) {
     meme_opt_List_String o;
-    o.present = true; o.value = val;
+    o.present = true; o.value = _meme_list_String_copy(val);
     return o;
 }
 static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String opt) {
@@ -2070,7 +2105,7 @@ static inline meme_list_String _meme_opt_List_String_unwrap(meme_opt_List_String
         printf("Unwrap failed: Optional value is nothing\n");
         exit(1);
     }
-    return opt.value;
+    return _meme_list_String_copy(opt.value);
 }
 static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_String opt) {
     if (!opt.present) return opt;
@@ -2131,14 +2166,18 @@ static inline meme_list_Node _meme_list_Node_new(void) {
     return l;
 }
 static inline meme_list_Node _meme_list_Node_create(int64_t count, Node const* items) {
+    if (count < 0) { printf("Error: out of memory\n"); exit(1); }
     meme_list_Node l;
     l.len = count;
     l.cap = count > 0 ? count : 4;
-    l.data = (Node*)malloc(sizeof(Node) * l.cap);
+    if ((uint64_t)l.cap > (uint64_t)(SIZE_MAX / sizeof(Node))) { printf("Error: out of memory\n"); exit(1); }
+    l.data = (Node*)malloc(sizeof(Node) * (size_t)l.cap);
     l.rc = (int64_t*)malloc(sizeof(int64_t));
     if (!l.data || !l.rc) { printf("Error: out of memory\n"); exit(1); }
     *l.rc = 1;
-    if (count > 0 && items) { memcpy(l.data, items, sizeof(Node) * count); }
+    if (count > 0 && items) {
+        for (int64_t i = 0; i < count; ++i) { l.data[i] = Node_copy(items[i]); }
+    }
     return l;
 }
 static inline meme_list_Node _meme_list_Node_copy(meme_list_Node l) {
@@ -2149,7 +2188,8 @@ static inline void _meme_list_Node_detach(meme_list_Node* l) {
     if (l->rc && *l->rc > 1) {
         (*l->rc)--;
         int64_t new_cap = l->len > 0 ? l->len : 4;
-        Node* nd = (Node*)malloc(sizeof(Node) * new_cap);
+        if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(Node))) { printf("Error: out of memory\n"); exit(1); }
+        Node* nd = (Node*)malloc(sizeof(Node) * (size_t)new_cap);
         int64_t* nrc = (int64_t*)malloc(sizeof(int64_t));
         if (!nd || !nrc) { printf("Error: out of memory\n"); exit(1); }
         *nrc = 1;
@@ -2181,7 +2221,7 @@ static inline void _meme_list_Node_append(meme_list_Node* l, Node val) {
             *l->rc = 1;
         }
     }
-    l->data[l->len++] = val;
+    l->data[l->len++] = Node_copy(val);
 }
 static inline void _meme_list_Node_insert(meme_list_Node* l, int64_t idx, Node val) {
     _meme_list_Node_detach(l);
@@ -2202,7 +2242,7 @@ static inline void _meme_list_Node_insert(meme_list_Node* l, int64_t idx, Node v
         }
     }
     for (int64_t i = l->len; i > idx; --i) l->data[i] = l->data[i - 1];
-    l->data[idx] = val;
+    l->data[idx] = Node_copy(val);
     l->len++;
 }
 static inline Node _meme_list_Node_get(meme_list_Node l, int64_t idx) {
@@ -2210,7 +2250,7 @@ static inline Node _meme_list_Node_get(meme_list_Node l, int64_t idx) {
         printf("Error: list index out of range\n");
         exit(1);
     }
-    return l.data[idx];
+    return Node_copy(l.data[idx]);
 }
 static inline void _meme_list_Node_set(meme_list_Node* l, int64_t idx, Node val) {
     if (idx < 0 || idx >= l->len) {
@@ -2218,7 +2258,7 @@ static inline void _meme_list_Node_set(meme_list_Node* l, int64_t idx, Node val)
         exit(1);
     }
     _meme_list_Node_detach(l);
-    l->data[idx] = val;
+    l->data[idx] = Node_copy(val);
 }
 static inline void _meme_list_Node_remove(meme_list_Node* l, int64_t idx) {
     if (idx < 0 || idx >= l->len) {
@@ -2442,10 +2482,10 @@ static bool _meme_parse_jv(const char* s, size_t* i, _MemeJV** out, int depth) {
             _MemeJV* elem = NULL;
             if (!_meme_parse_jv(s, i, &elem, depth + 1)) { _meme_free_jv(v); return false; }
             if (v->arr_len >= cap) {
-                if (cap > SIZE_MAX / 2 / sizeof(_MemeJV*)) { _meme_free_jv(v); return false; }
+                if (cap > SIZE_MAX / 2 / sizeof(_MemeJV*)) { _meme_free_jv(elem); _meme_free_jv(v); return false; }
                 cap *= 2;
                 _MemeJV** tmp_arr = (_MemeJV**)realloc(v->arr, sizeof(_MemeJV*) * cap);
-                if (!tmp_arr) { _meme_free_jv(v); return false; }
+                if (!tmp_arr) { _meme_free_jv(elem); _meme_free_jv(v); return false; }
                 v->arr = tmp_arr;
             }
             v->arr[v->arr_len++] = elem;
@@ -2475,10 +2515,10 @@ static bool _meme_parse_jv(const char* s, size_t* i, _MemeJV** out, int depth) {
             _MemeJV* val = NULL;
             if (!_meme_parse_jv(s, i, &val, depth + 1)) { free(key); _meme_free_jv(v); return false; }
             if (v->obj_len >= cap) {
-                if (cap > SIZE_MAX / 2 / sizeof(_MemeJField)) { free(key); _meme_free_jv(v); return false; }
+                if (cap > SIZE_MAX / 2 / sizeof(_MemeJField)) { free(key); _meme_free_jv(val); _meme_free_jv(v); return false; }
                 cap *= 2;
                 _MemeJField* tmp_obj = (_MemeJField*)realloc(v->obj, sizeof(_MemeJField) * cap);
-                if (!tmp_obj) { free(key); _meme_free_jv(v); return false; }
+                if (!tmp_obj) { free(key); _meme_free_jv(val); _meme_free_jv(v); return false; }
                 v->obj = tmp_obj;
             }
             v->obj[v->obj_len].key = key;
@@ -2622,7 +2662,9 @@ static Node make_node(const char* kind, const char* value, int64_t line, meme_op
     (void)value;
     (void)line;
     (void)child;
+    child = _meme_opt_Node_copy(child);
     (void)children;
+    children = _meme_list_Node_copy(children);
     return (Node){ .kind = kind, .value = value, .line = line, .child = _meme_opt_Node_copy(child), .children = _meme_list_Node_copy(children) };
 }
 
@@ -2631,6 +2673,7 @@ static Node make_wrapper(const char* kind, const char* value, int64_t line, Node
     (void)value;
     (void)line;
     (void)child;
+    child = Node_copy(child);
     meme_list_Node empty_children = _meme_list_Node_new();
     (void)empty_children;
     return (Node){ .kind = kind, .value = value, .line = line, .child = _meme_opt_Node_some(child), .children = _meme_list_Node_copy(empty_children) };
@@ -2641,6 +2684,7 @@ static Node make_block(const char* kind, const char* value, int64_t line, meme_l
     (void)value;
     (void)line;
     (void)children;
+    children = _meme_list_Node_copy(children);
     return (Node){ .kind = kind, .value = value, .line = line, .child = (meme_opt_Node){0}, .children = _meme_list_Node_copy(children) };
 }
 
@@ -2669,6 +2713,7 @@ static const char* indent_spaces(int64_t level) {
 
 static const char* node_to_string(Node node, int64_t level) {
     (void)node;
+    node = Node_copy(node);
     (void)level;
     const char* ind = indent_spaces(level);
     (void)ind;
@@ -2678,15 +2723,15 @@ static const char* node_to_string(Node node, int64_t level) {
         out = _meme_str_concat(_meme_str_concat(out, " "), node.value);
     }
     out = _meme_str_concat(out, "\n");
-    if (((node.child).present)) {
-        Node ch = _meme_opt_Node_unwrap(node.child);
+    if (((_meme_opt_Node_copy(node.child)).present)) {
+        Node ch = _meme_opt_Node_unwrap(_meme_opt_Node_copy(node.child));
         (void)ch;
         out = _meme_str_concat(out, node_to_string(Node_copy(ch), (level + 1LL)));
     }
     {
-        meme_list_Node _meme_col = _meme_list_Node_copy(node.children);
+        meme_list_Node _meme_col = _meme_list_Node_copy(_meme_list_Node_copy(node.children));
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
-            Node c = _meme_col.data[_meme_idx];
+            Node c = Node_copy(_meme_col.data[_meme_idx]);
             (void)c;
             out = _meme_str_concat(out, node_to_string(Node_copy(c), (level + 1LL)));
         }
@@ -2696,6 +2741,7 @@ static const char* node_to_string(Node node, int64_t level) {
 
 static void emit_tree_text(Node node) {
     (void)node;
+    node = Node_copy(node);
     const char* text = node_to_string(Node_copy(node), 0LL);
     (void)text;
     printf("%s\n", _meme_fmt_string(text));
@@ -2703,20 +2749,21 @@ static void emit_tree_text(Node node) {
 
 static int64_t count_opaque_nodes(Node node) {
     (void)node;
+    node = Node_copy(node);
     int64_t count = 0LL;
     (void)count;
     if ((strcmp(node.kind, "opaque") == 0)) {
         count = (count + 1LL);
     }
-    if (((node.child).present)) {
-        Node ch = _meme_opt_Node_unwrap(node.child);
+    if (((_meme_opt_Node_copy(node.child)).present)) {
+        Node ch = _meme_opt_Node_unwrap(_meme_opt_Node_copy(node.child));
         (void)ch;
         count = (count + count_opaque_nodes(Node_copy(ch)));
     }
     {
-        meme_list_Node _meme_col = _meme_list_Node_copy(node.children);
+        meme_list_Node _meme_col = _meme_list_Node_copy(_meme_list_Node_copy(node.children));
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
-            Node c = _meme_col.data[_meme_idx];
+            Node c = Node_copy(_meme_col.data[_meme_idx]);
             (void)c;
             count = (count + count_opaque_nodes(Node_copy(c)));
         }
@@ -2726,39 +2773,41 @@ static int64_t count_opaque_nodes(Node node) {
 
 static bool trees_equal(Node a, Node b) {
     (void)a;
+    a = Node_copy(a);
     (void)b;
+    b = Node_copy(b);
     if ((strcmp(a.kind, b.kind) != 0)) {
         return false;
     }
     if ((strcmp(a.value, b.value) != 0)) {
         return false;
     }
-    if (((!(a.child).present) && ((b.child).present))) {
+    if (((!(_meme_opt_Node_copy(a.child)).present) && ((_meme_opt_Node_copy(b.child)).present))) {
         return false;
     }
-    if ((((a.child).present) && (!(b.child).present))) {
+    if ((((_meme_opt_Node_copy(a.child)).present) && (!(_meme_opt_Node_copy(b.child)).present))) {
         return false;
     }
-    if ((((a.child).present) && ((b.child).present))) {
-        Node ch_a = _meme_opt_Node_unwrap(a.child);
+    if ((((_meme_opt_Node_copy(a.child)).present) && ((_meme_opt_Node_copy(b.child)).present))) {
+        Node ch_a = _meme_opt_Node_unwrap(_meme_opt_Node_copy(a.child));
         (void)ch_a;
-        Node ch_b = _meme_opt_Node_unwrap(b.child);
+        Node ch_b = _meme_opt_Node_unwrap(_meme_opt_Node_copy(b.child));
         (void)ch_b;
         if ((!trees_equal(Node_copy(ch_a), Node_copy(ch_b)))) {
             return false;
         }
     }
-    if ((((int64_t)(a.children).len) != ((int64_t)(b.children).len))) {
+    if ((((int64_t)(_meme_list_Node_copy(a.children)).len) != ((int64_t)(_meme_list_Node_copy(b.children)).len))) {
         return false;
     }
-    int64_t n = ((int64_t)(a.children).len);
+    int64_t n = ((int64_t)(_meme_list_Node_copy(a.children)).len);
     (void)n;
     {
         int64_t _start = 0LL;
         int64_t _end = (n - 1LL);
         for (int64_t i = _start; i <= _end; ++i) {
             (void)i;
-            if ((!trees_equal(_meme_list_Node_get(a.children, i), _meme_list_Node_get(b.children, i)))) {
+            if ((!trees_equal(_meme_list_Node_get(_meme_list_Node_copy(a.children), i), _meme_list_Node_get(_meme_list_Node_copy(b.children), i)))) {
                 return false;
             }
         }
@@ -2768,7 +2817,9 @@ static bool trees_equal(Node a, Node b) {
 
 static const char* tree_diff(Node a, Node b, const char* path) {
     (void)a;
+    a = Node_copy(a);
     (void)b;
+    b = Node_copy(b);
     (void)path;
     if ((strcmp(a.kind, b.kind) != 0)) {
         return _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("kind mismatch at ", path), ": "), a.kind), " vs "), b.kind);
@@ -2776,30 +2827,30 @@ static const char* tree_diff(Node a, Node b, const char* path) {
     if ((strcmp(a.value, b.value) != 0)) {
         return _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("value mismatch at ", path), " ("), a.kind), "): \""), a.value), "\" vs \""), b.value), "\"");
     }
-    if (((!(a.child).present) && ((b.child).present))) {
+    if (((!(_meme_opt_Node_copy(a.child)).present) && ((_meme_opt_Node_copy(b.child)).present))) {
         return _meme_str_concat(_meme_str_concat("child mismatch at ", path), ": nothing vs child");
     }
-    if ((((a.child).present) && (!(b.child).present))) {
+    if ((((_meme_opt_Node_copy(a.child)).present) && (!(_meme_opt_Node_copy(b.child)).present))) {
         return _meme_str_concat(_meme_str_concat("child mismatch at ", path), ": child vs nothing");
     }
-    if ((((a.child).present) && ((b.child).present))) {
-        const char* d = tree_diff(_meme_opt_Node_unwrap(a.child), _meme_opt_Node_unwrap(b.child), _meme_str_concat(path, ".child"));
+    if ((((_meme_opt_Node_copy(a.child)).present) && ((_meme_opt_Node_copy(b.child)).present))) {
+        const char* d = tree_diff(_meme_opt_Node_unwrap(_meme_opt_Node_copy(a.child)), _meme_opt_Node_unwrap(_meme_opt_Node_copy(b.child)), _meme_str_concat(path, ".child"));
         (void)d;
         if ((_meme_str_len(d) > 0LL)) {
             return d;
         }
     }
-    if ((((int64_t)(a.children).len) != ((int64_t)(b.children).len))) {
-        return _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("children count mismatch at ", path), ": "), _meme_fmt_int(((int64_t)(a.children).len))), " vs "), _meme_fmt_int(((int64_t)(b.children).len)));
+    if ((((int64_t)(_meme_list_Node_copy(a.children)).len) != ((int64_t)(_meme_list_Node_copy(b.children)).len))) {
+        return _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("children count mismatch at ", path), ": "), _meme_fmt_int(((int64_t)(_meme_list_Node_copy(a.children)).len))), " vs "), _meme_fmt_int(((int64_t)(_meme_list_Node_copy(b.children)).len)));
     }
-    int64_t n = ((int64_t)(a.children).len);
+    int64_t n = ((int64_t)(_meme_list_Node_copy(a.children)).len);
     (void)n;
     {
         int64_t _start = 0LL;
         int64_t _end = (n - 1LL);
         for (int64_t i = _start; i <= _end; ++i) {
             (void)i;
-            const char* cd = tree_diff(_meme_list_Node_get(a.children, i), _meme_list_Node_get(b.children, i), _meme_str_concat(_meme_str_concat(_meme_str_concat(path, "["), _meme_fmt_int(i)), "]"));
+            const char* cd = tree_diff(_meme_list_Node_get(_meme_list_Node_copy(a.children), i), _meme_list_Node_get(_meme_list_Node_copy(b.children), i), _meme_str_concat(_meme_str_concat(_meme_str_concat(path, "["), _meme_fmt_int(i)), "]"));
             (void)cd;
             if ((_meme_str_len(cd) > 0LL)) {
                 return cd;

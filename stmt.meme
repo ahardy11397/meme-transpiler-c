@@ -499,7 +499,10 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                     append stmt_node to statements
                     set idx to idx + 1
                 else:
-                    define expr_res: ParseExprResult as parse_expr(l_tokens, 1, from_pos)
+                    define rem_start: Int as 1
+                    if from_pos > 2 and l_tokens[1].kind != "string" and (l_tokens[1].value == "item" or l_tokens[1].value == "element"):
+                        set rem_start to 2
+                    define expr_res: ParseExprResult as parse_expr(l_tokens, rem_start, from_pos)
                     define stmt_node: Node as make_node("remove", target_str, stmt_line, optional expr_res.node, empty_nodes)
                     append stmt_node to statements
                     set idx to idx + 1

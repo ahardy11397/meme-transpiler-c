@@ -1872,11 +1872,20 @@ function resolve_module_path(base_dir: String, mod_name: String) -> String:
 function is_symlink_segment(seg: String) -> Bool:
     if length of string seg == 0 or seg == "/" or seg == "." or seg == "..":
         return false
-    define res: Optional<ProcessResult> as run command ["test", "-L", seg]
-    if res is not nothing:
-        if (value of res).exit_code == 0:
-            return true
-    return false
+    define test_bin: String as ""
+    if file exists "/usr/bin/test":
+        set test_bin to "/usr/bin/test"
+    else if file exists "/bin/test":
+        set test_bin to "/bin/test"
+    else:
+        return true
+    define res: Optional<ProcessResult> as run command [test_bin, "-L", seg]
+    if res is nothing:
+        return true
+    define ec: Int as (value of res).exit_code
+    if ec == 1:
+        return false
+    return true
 
 function is_symlink_path(path: String) -> Bool:
     define n: Int as length of string path

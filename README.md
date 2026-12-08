@@ -65,7 +65,7 @@ The transpiler covers the core Memelang grammar and AST nodes:
 * **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` with deep equality for records and containers.
 * **String Operations**: String concatenation (`+`), `length of string`, `char at <idx> of <s>`, `slice <s> from <start> to <end>`, `index of <subseq> in <s>`, `split <s> with <delim>`, `number of <s>` (codepoint), `character of <code>`, `is digit`, `is letter`, `is uppercase`, `is lowercase`.
 * **Optional Types**: `value of <opt>` (checked unwrap), `value of <opt> or else <default>`, `<opt> is nothing`, `<opt> is not nothing`.
-* **Collections**: List literals `[...]`, Set literals `{...}`, Map literals `{"k": v}`, list/map indexing `m[k]`, `contains`, `keys of`, `values of`.
+* **Collections**: List literals `[...]`, Set literals `{...}`, Map literals `{"k": v}`, list/map indexing `m[k]`, `contains`.
 * **Cryptography & Math**: `sha256 of <expr>`, `abs`, `min`, `max`, `round`, `floor`, `ceil`.
 * **CLI Arguments**: `argument count`, `argument at <idx>`.
 * **File & JSON Reading**:
