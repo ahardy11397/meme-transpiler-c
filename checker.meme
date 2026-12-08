@@ -47,6 +47,28 @@ record ModuleExports:
     functions: List<FnDef>
     errors: List<TypeError>
 
+record LoadModuleResult:
+    exports: ModuleExports
+    cache: List<ModuleExports>
+
+record ScopedVerifyResult:
+    res: VerifyResult
+    cache: List<ModuleExports>
+
+function is_builtin_record_name(name: String) -> Bool:
+    if name == "ProcessResult":
+        return true
+    return false
+
+function builtin_record_defs() -> List<RecordDef>:
+    define out: List<RecordDef> as empty List<RecordDef>
+    define pr_fields: List<FieldDef> as empty List<FieldDef>
+    append FieldDef(name="exit_code", field_type="Int") to pr_fields
+    append FieldDef(name="stdout", field_type="String") to pr_fields
+    append FieldDef(name="stderr", field_type="String") to pr_fields
+    append RecordDef(name="ProcessResult", fields=pr_fields) to out
+    return out
+
 function is_base_type(t: String) -> Bool:
     if t == "Int" or t == "Float" or t == "String" or t == "Bool":
         return true
@@ -701,6 +723,72 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
                     append TypeError(line=expr.line, message="read string from file requires String path, got " + p_res.inferred_type) to errs
             return InferResult(inferred_type="String", errors=errs)
+        if expr.value == "read_file_lines":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define p_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in p_res.errors:
+                    append e to errs
+                if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="read lines from file requires String path, got " + p_res.inferred_type) to errs
+            return InferResult(inferred_type="List<String>", errors=errs)
+        if expr.value == "list_files":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define p_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in p_res.errors:
+                    append e to errs
+                if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="list files in requires String path, got " + p_res.inferred_type) to errs
+            return InferResult(inferred_type="List<String>", errors=errs)
+        if expr.value == "env_var":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define v_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in v_res.errors:
+                    append e to errs
+                if v_res.inferred_type != "String" and v_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="environment variable name must be String, got " + v_res.inferred_type) to errs
+            return InferResult(inferred_type="Optional<String>", errors=errs)
+        if expr.value == "current_epoch":
+            return ok_infer("Int")
+        if expr.value == "current_dir":
+            return ok_infer("String")
+        if expr.value == "read_line_opt":
+            return ok_infer("Optional<String>")
+        if expr.value == "run_command":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is nothing:
+                append TypeError(line=expr.line, message="run_command requires List<String> argv") to errs
+            else:
+                define a_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in a_res.errors:
+                    append e to errs
+                if a_res.inferred_type != "List<String>" and a_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="run_command requires List<String> argv, got " + a_res.inferred_type) to errs
+            return InferResult(inferred_type="Optional<ProcessResult>", errors=errs)
+        if expr.value == "run_interactive":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is nothing:
+                append TypeError(line=expr.line, message="run_interactive requires List<String> argv") to errs
+            else:
+                define a_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in a_res.errors:
+                    append e to errs
+                if a_res.inferred_type != "List<String>" and a_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="run_interactive requires List<String> argv, got " + a_res.inferred_type) to errs
+            return InferResult(inferred_type="Optional<Int>", errors=errs)
+        if expr.value == "try_change_dir":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is nothing:
+                append TypeError(line=expr.line, message="try_change_dir requires String path") to errs
+            else:
+                define p_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in p_res.errors:
+                    append e to errs
+                if p_res.inferred_type != "String" and p_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="try_change_dir requires String path, got " + p_res.inferred_type) to errs
+            return InferResult(inferred_type="Bool", errors=errs)
         if expr.value == "file_exists":
             return ok_infer("Bool")
         if expr.value starts with "read_json_record:":
@@ -815,8 +903,20 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if right_t != "String" and right_t != "unknown":
                     append TypeError(line=expr.line, message="read string from file or else default must be String, got " + right_t) to errs
                 return InferResult(inferred_type="String", errors=errs)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_file_lines":
+                if expr.children[1].kind == "nothing" or right_t == "nothing" or right_t == "Optional<Void>":
+                    return InferResult(inferred_type="Optional<List<String>>", errors=errs)
+                if not types_compatible("List<String>", right_t) and right_t != "unknown":
+                    append TypeError(line=expr.line, message="read lines from file or else default must be List<String>, got " + right_t) to errs
+                return InferResult(inferred_type="List<String>", errors=errs)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_line_opt":
+                if expr.children[1].kind == "nothing" or right_t == "nothing" or right_t == "Optional<Void>":
+                    return InferResult(inferred_type="Optional<String>", errors=errs)
+                if right_t != "String" and right_t != "unknown":
+                    append TypeError(line=expr.line, message="read_line_opt fallback must have type String, got " + right_t) to errs
+                return InferResult(inferred_type="String", errors=errs)
             if left_t starts with "Optional<":
-                if right_t == "nothing" or right_t == "Optional<Void>":
+                if expr.children[1].kind == "nothing" or right_t == "nothing" or right_t == "Optional<Void>":
                     return InferResult(inferred_type=left_t, errors=errs)
                 define opt_inner: String as element_type_of(left_t)
                 if not types_compatible(opt_inner, right_t) and right_t != "unknown" and opt_inner != "unknown":
@@ -906,7 +1006,7 @@ function block_returns_on_all_paths(stmts: List<Node>) -> Bool:
 function stmt_returns_on_all_paths(s: Node) -> Bool:
     if s.kind == "return":
         return true
-    if s.kind == "exit":
+    if s.kind == "exit" or s.kind == "fail":
         return true
     if s.kind == "if":
         define num_b: Int as length of s.children
@@ -1567,6 +1667,79 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
             if df_res.inferred_type != "String" and df_res.inferred_type != "unknown":
                 append TypeError(line=stmt.line, message="delete file requires String filepath, got " + df_res.inferred_type) to errs
 
+    else if skind == "append-file":
+        if length of stmt.children > 0:
+            define fp_res: InferResult as infer_expr(stmt.children[0], symbols, records, functions)
+            for each e in fp_res.errors:
+                append e to errs
+            if fp_res.inferred_type != "String" and fp_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="append_file requires String filepath, got " + fp_res.inferred_type) to errs
+        if stmt.child is not nothing:
+            define c_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in c_res.errors:
+                append e to errs
+            if c_res.inferred_type != "String" and c_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="append_file requires String content, got " + c_res.inferred_type) to errs
+
+    else if skind == "copy-file" or skind == "move-file" or skind == "rename-file":
+        if stmt.child is not nothing:
+            define s_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in s_res.errors:
+                append e to errs
+            if s_res.inferred_type != "String" and s_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message=skind + " requires String source path, got " + s_res.inferred_type) to errs
+        if length of stmt.children > 0:
+            define d_res: InferResult as infer_expr(stmt.children[0], symbols, records, functions)
+            for each e in d_res.errors:
+                append e to errs
+            if d_res.inferred_type != "String" and d_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message=skind + " requires String destination path, got " + d_res.inferred_type) to errs
+
+    else if skind == "create-dir":
+        if stmt.child is not nothing:
+            define cd_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in cd_res.errors:
+                append e to errs
+            if cd_res.inferred_type != "String" and cd_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="create directory requires String path, got " + cd_res.inferred_type) to errs
+
+    else if skind == "change_dir":
+        if stmt.child is nothing:
+            append TypeError(line=stmt.line, message="change_dir missing path") to errs
+        else:
+            define cd_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in cd_res.errors:
+                append e to errs
+            if cd_res.inferred_type != "String" and cd_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="change_dir requires String path, got " + cd_res.inferred_type) to errs
+
+    else if skind == "set_env_var":
+        if stmt.child is nothing or length of stmt.children == 0:
+            append TypeError(line=stmt.line, message="set_env_var missing operands") to errs
+        else:
+            define vn_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in vn_res.errors:
+                append e to errs
+            if vn_res.inferred_type != "String" and vn_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="set_env_var var_name must be String, got " + vn_res.inferred_type) to errs
+            define vv_res: InferResult as infer_expr(stmt.children[0], symbols, records, functions)
+            for each e in vv_res.errors:
+                append e to errs
+            if vv_res.inferred_type != "String" and vv_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="set_env_var value must be String, got " + vv_res.inferred_type) to errs
+
+    else if skind == "record":
+        if current_depth > 0 and is_builtin_record_name(stmt.value):
+            append TypeError(line=stmt.line, message="cannot redefine built-in record " + stmt.value) to errs
+
+    else if skind == "fail":
+        if stmt.child is not nothing:
+            define fl_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in fl_res.errors:
+                append e to errs
+            if fl_res.inferred_type != "String" and fl_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="fail with requires String message, got " + fl_res.inferred_type) to errs
+
     else if skind == "test":
         if not is_valid_identifier(stmt.value):
             append TypeError(line=stmt.line, message="invalid test name: " + stmt.value) to errs
@@ -1696,19 +1869,48 @@ function resolve_module_path(base_dir: String, mod_name: String) -> String:
         set raw to base_dir + "/" + with_ext
     return normalize_file_path(raw)
 
-function load_module(mod_name: String, base_dir: String, call_stack: List<String>, stack_names: List<String>, use_line: Int, cache: List<ModuleExports>) -> ModuleExports:
+function is_symlink_segment(seg: String) -> Bool:
+    if length of string seg == 0 or seg == "/" or seg == "." or seg == "..":
+        return false
+    define res: Optional<ProcessResult> as run command ["test", "-L", seg]
+    if res is not nothing:
+        if (value of res).exit_code == 0:
+            return true
+    return false
+
+function is_symlink_path(path: String) -> Bool:
+    define n: Int as length of string path
+    if n == 0:
+        return false
+    for i from 0 to n - 1:
+        if char at i of path == "/" and i > 0 and char at (i - 1) of path != "/":
+            define seg: String as slice path from 0 to i
+            if is_symlink_segment(seg):
+                return true
+    if char at (n - 1) of path != "/":
+        if is_symlink_segment(path):
+            return true
+    return false
+
+function load_module(mod_name: String, base_dir: String, call_stack: List<String>, stack_names: List<String>, use_line: Int, cache: List<ModuleExports>) -> LoadModuleResult:
     define empty_recs: List<RecordDef> as empty List<RecordDef>
     define empty_fns: List<FnDef> as empty List<FnDef>
     define errs: List<TypeError> as empty List<TypeError>
+    if length of call_stack >= 64:
+        append TypeError(line=use_line, message="module import depth exceeded limit") to errs
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_name, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
     if not is_valid_module_name(mod_name):
         append TypeError(line=use_line, message="invalid or absolute module path: " + mod_name) to errs
-        return ModuleExports(module_name=mod_name, module_path=mod_name, records=empty_recs, functions=empty_fns, errors=errs)
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_name, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
     define mod_path: String as resolve_module_path(base_dir, mod_name)
+    if is_symlink_path(mod_path):
+        append TypeError(line=use_line, message="Refusing to import symlinked module: " + mod_name) to errs
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
 
     # 1. Check cache
     for each cached in cache:
         if cached.module_path == mod_path:
-            return cached
+            return LoadModuleResult(exports=cached, cache=cache)
 
     # 2. Check for circular import in call_stack
     define stack_len: Int as length of call_stack
@@ -1723,20 +1925,20 @@ function load_module(mod_name: String, base_dir: String, call_stack: List<String
             set cycle_str to cycle_str + stack_names[i] + " -> "
         set cycle_str to cycle_str + mod_name
         append TypeError(line=use_line, message="Circular import detected: " + cycle_str) to errs
-        return ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs)
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
 
     # 3. Check if file exists / read content
     define content_opt: Optional<String> as read string from file mod_path or else nothing
     if content_opt is nothing:
         append TypeError(line=use_line, message="Module file not found: " + mod_path) to errs
-        return ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs)
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
 
     # 4. Parse module file
     define content: String as value of content_opt
     define node_opt: Optional<Node> as parse_source(content)
     if node_opt is nothing:
         append TypeError(line=use_line, message="failed to parse module file: " + mod_path) to errs
-        return ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs)
+        return LoadModuleResult(exports=ModuleExports(module_name=mod_name, module_path=mod_path, records=empty_recs, functions=empty_fns, errors=errs), cache=cache)
 
     define root: Node as value of node_opt
 
@@ -1757,8 +1959,9 @@ function load_module(mod_name: String, base_dir: String, call_stack: List<String
     append mod_name to next_names
 
     # 7. Verify the module file
-    define v_res: VerifyResult as check_file_ast_scoped(root, mod_path, next_stack, next_names, cache)
-    for each e in v_res.errors:
+    define sv_res: ScopedVerifyResult as check_file_ast_scoped(root, mod_path, next_stack, next_names, cache)
+    set cache to sv_res.cache
+    for each e in sv_res.res.errors:
         append e to errs
 
     # 8. Extract the module's own exported records and functions from root
@@ -1768,15 +1971,16 @@ function load_module(mod_name: String, base_dir: String, call_stack: List<String
     for each stmt in root.children:
         if stmt.kind == "record":
             define rec_name: String as stmt.value
-            define field_defs: List<FieldDef> as empty List<FieldDef>
-            for each f_node in stmt.children:
-                if f_node.kind == "field":
-                    define ftype: String as "unknown"
-                    if f_node.child is not nothing:
-                        define type_node: Node as value of f_node.child
-                        set ftype to type_node.value
-                    append FieldDef(name=f_node.value, field_type=ftype) to field_defs
-            append RecordDef(name=rec_name, fields=field_defs) to mod_records
+            if not is_builtin_record_name(rec_name):
+                define field_defs: List<FieldDef> as empty List<FieldDef>
+                for each f_node in stmt.children:
+                    if f_node.kind == "field":
+                        define ftype: String as "unknown"
+                        if f_node.child is not nothing:
+                            define type_node: Node as value of f_node.child
+                            set ftype to type_node.value
+                        append FieldDef(name=f_node.value, field_type=ftype) to field_defs
+                append RecordDef(name=rec_name, fields=field_defs) to mod_records
         else if stmt.kind == "function":
             define fn_name: String as stmt.value
             define p_names: List<String> as empty List<String>
@@ -1800,10 +2004,10 @@ function load_module(mod_name: String, base_dir: String, call_stack: List<String
 
     define result: ModuleExports as ModuleExports(module_name=mod_name, module_path=mod_path, records=mod_records, functions=mod_functions, errors=errs)
     append result to cache
-    return result
+    return LoadModuleResult(exports=result, cache=cache)
 
-function check_file_ast_scoped(root: Node, path: String, call_stack: List<String>, stack_names: List<String>, cache: List<ModuleExports>) -> VerifyResult:
-    define records: List<RecordDef> as empty List<RecordDef>
+function check_file_ast_scoped(root: Node, path: String, call_stack: List<String>, stack_names: List<String>, cache: List<ModuleExports>) -> ScopedVerifyResult:
+    define records: List<RecordDef> as builtin_record_defs()
     define functions: List<FnDef> as empty List<FnDef>
     define all_errors: List<TypeError> as empty List<TypeError>
     define checked_count: Int as 0
@@ -1813,11 +2017,15 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
     for each stmt in root.children:
         if stmt.kind == "use":
             define mod_name: String as stmt.value
-            define mod_res: ModuleExports as load_module(mod_name, base_dir, call_stack, stack_names, stmt.line, cache)
+            define lm_res: LoadModuleResult as load_module(mod_name, base_dir, call_stack, stack_names, stmt.line, cache)
+            set cache to lm_res.cache
+            define mod_res: ModuleExports as lm_res.exports
             for each e in mod_res.errors:
                 append e to all_errors
             for each r in mod_res.records:
-                if has_record(records, r.name):
+                if is_builtin_record_name(r.name):
+                    append TypeError(line=stmt.line, message="cannot redefine built-in record " + r.name) to all_errors
+                else if has_record(records, r.name):
                     append TypeError(line=stmt.line, message="duplicate record definition " + r.name) to all_errors
                 else:
                     append r to records
@@ -1829,34 +2037,37 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
 
         else if stmt.kind == "record":
             define rec_name: String as stmt.value
-            if not is_valid_identifier(rec_name):
-                append TypeError(line=stmt.line, message="invalid record identifier: " + rec_name) to all_errors
-            if has_record(records, rec_name):
-                append TypeError(line=stmt.line, message="duplicate record definition " + rec_name) to all_errors
+            if is_builtin_record_name(rec_name):
+                append TypeError(line=stmt.line, message="cannot redefine built-in record " + rec_name) to all_errors
             else:
-                define field_defs: List<FieldDef> as empty List<FieldDef>
-                for each f_node in stmt.children:
-                    if f_node.kind == "field":
-                        define fname: String as f_node.value
-                        if not is_valid_identifier(fname):
-                            append TypeError(line=f_node.line, message="invalid field identifier: " + fname) to all_errors
-                        define has_dup: Bool as false
-                        for each fd in field_defs:
-                            if fd.name == fname:
-                                set has_dup to true
-                                break
-                        if has_dup:
-                            append TypeError(line=f_node.line, message="duplicate field " + fname + " in record " + rec_name) to all_errors
-                        define ftype: String as "unknown"
-                        if f_node.child is not nothing:
-                            define type_node: Node as value of f_node.child
-                            set ftype to type_node.value
-                        if not is_valid_type(ftype, records, rec_name):
-                            append TypeError(line=f_node.line, message="unknown field type " + ftype + " in record " + rec_name) to all_errors
-                        append FieldDef(name=fname, field_type=ftype) to field_defs
-                    else if f_node.kind == "opaque":
-                        append TypeError(line=f_node.line, message="unrecognized record field: " + f_node.value) to all_errors
-                append RecordDef(name=rec_name, fields=field_defs) to records
+                if not is_valid_identifier(rec_name):
+                    append TypeError(line=stmt.line, message="invalid record identifier: " + rec_name) to all_errors
+                if has_record(records, rec_name):
+                    append TypeError(line=stmt.line, message="duplicate record definition " + rec_name) to all_errors
+                else:
+                    define field_defs: List<FieldDef> as empty List<FieldDef>
+                    for each f_node in stmt.children:
+                        if f_node.kind == "field":
+                            define fname: String as f_node.value
+                            if not is_valid_identifier(fname):
+                                append TypeError(line=f_node.line, message="invalid field identifier: " + fname) to all_errors
+                            define has_dup: Bool as false
+                            for each fd in field_defs:
+                                if fd.name == fname:
+                                    set has_dup to true
+                                    break
+                            if has_dup:
+                                append TypeError(line=f_node.line, message="duplicate field " + fname + " in record " + rec_name) to all_errors
+                            define ftype: String as "unknown"
+                            if f_node.child is not nothing:
+                                define type_node: Node as value of f_node.child
+                                set ftype to type_node.value
+                            if not is_valid_type(ftype, records, rec_name):
+                                append TypeError(line=f_node.line, message="unknown field type " + ftype + " in record " + rec_name) to all_errors
+                            append FieldDef(name=fname, field_type=ftype) to field_defs
+                        else if f_node.kind == "opaque":
+                            append TypeError(line=f_node.line, message="unrecognized record field: " + f_node.value) to all_errors
+                    append RecordDef(name=rec_name, fields=field_defs) to records
 
         else if stmt.kind == "function":
             define fn_name: String as stmt.value
@@ -1911,7 +2122,20 @@ function check_file_ast_scoped(root: Node, path: String, call_stack: List<String
         for each e in stmt_res.errors:
             append e to all_errors
 
-    return VerifyResult(path=path, statements_checked=checked_count, errors=all_errors)
+    return ScopedVerifyResult(res=VerifyResult(path=path, statements_checked=checked_count, errors=all_errors), cache=cache)
+
+function list_has_str(items: List<String>, target: String) -> Bool:
+    for each it in items:
+        if it == target:
+            return true
+    return false
+
+function has_dup_error(errs: List<TypeError>, prefix: String, sym_name: String) -> Bool:
+    define needle: String as prefix + sym_name
+    for each e in errs:
+        if e.message == needle:
+            return true
+    return false
 
 function check_file_ast(root: Node, path: String) -> VerifyResult:
     define root_stem: String as get_file_stem(path)
@@ -1920,7 +2144,35 @@ function check_file_ast(root: Node, path: String) -> VerifyResult:
     append path to call_stack
     append root_stem to stack_names
     define cache: List<ModuleExports> as empty List<ModuleExports>
-    return check_file_ast_scoped(root, path, call_stack, stack_names, cache)
+    define sv_res: ScopedVerifyResult as check_file_ast_scoped(root, path, call_stack, stack_names, cache)
+    define final_errs: List<TypeError> as sv_res.res.errors
+    define seen_paths: List<String> as empty List<String>
+    define mod_recs: List<String> as empty List<String>
+    define mod_fns: List<String> as empty List<String>
+    for each m in sv_res.cache:
+        if list_has_str(seen_paths, m.module_path):
+            continue
+        append m.module_path to seen_paths
+        for each r in m.records:
+            if list_has_str(mod_recs, r.name):
+                if not has_dup_error(final_errs, "duplicate record definition ", r.name):
+                    append TypeError(line=1, message="duplicate record definition " + r.name) to final_errs
+            else:
+                append r.name to mod_recs
+        for each f in m.functions:
+            if list_has_str(mod_fns, f.name):
+                if not has_dup_error(final_errs, "duplicate function ", f.name):
+                    append TypeError(line=1, message="duplicate function " + f.name) to final_errs
+            else:
+                append f.name to mod_fns
+    for each stmt in root.children:
+        if stmt.kind == "record":
+            if not is_builtin_record_name(stmt.value) and list_has_str(mod_recs, stmt.value) and not has_dup_error(final_errs, "duplicate record definition ", stmt.value):
+                append TypeError(line=stmt.line, message="duplicate record definition " + stmt.value) to final_errs
+        else if stmt.kind == "function":
+            if list_has_str(mod_fns, stmt.value) and not has_dup_error(final_errs, "duplicate function ", stmt.value):
+                append TypeError(line=stmt.line, message="duplicate function " + stmt.value) to final_errs
+    return VerifyResult(path=sv_res.res.path, statements_checked=sv_res.res.statements_checked, errors=final_errs)
 
 function verify_source(source: String, path: String) -> VerifyResult:
     define node_opt: Optional<Node> as parse_source(source)

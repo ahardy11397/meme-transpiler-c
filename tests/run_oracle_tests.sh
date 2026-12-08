@@ -76,6 +76,66 @@ run_oracle_case() {
     passed=$((passed + 1))
 }
 
+run_oracle_case_stdin() {
+    local name="$1"
+    local source_file="$2"
+    local stdin_data="$3"
+    shift 3
+    local argv=("$@")
+
+    echo -n "Running oracle test: $name ... "
+
+    rm -rf "$TMP_DIR/ref" "$TMP_DIR/nat"
+    mkdir -p "$TMP_DIR/ref" "$TMP_DIR/nat"
+
+    # 1. Reference compile & build
+    "$MEME_BIN" compile "$source_file" --provider heuristic --target c -o "$TMP_DIR/ref/a.c"
+    gcc -std=c11 -O2 "$TMP_DIR/ref/a.c" -lm -o "$TMP_DIR/ref/a"
+
+    # 2. Transpiler compile & build
+    "$TRANSPILER_BIN" transpile "$source_file" -o "$TMP_DIR/nat/b.c"
+    gcc -std=c11 -O2 "$TMP_DIR/nat/b.c" -lm -o "$TMP_DIR/nat/b"
+
+    # 3. Execute reference in isolated ref subdir
+    printf '%b' "$stdin_data" > "$TMP_DIR/in.txt"
+    set +e
+    if [ ${#argv[@]} -gt 0 ]; then
+        (cd "$TMP_DIR/ref" && ./a "${argv[@]}") < "$TMP_DIR/in.txt" > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        local a_code=$?
+    else
+        (cd "$TMP_DIR/ref" && ./a) < "$TMP_DIR/in.txt" > "$TMP_DIR/a.out" 2> "$TMP_DIR/a.err"
+        local a_code=$?
+    fi
+
+    # 4. Execute transpiled binary in isolated nat subdir
+    if [ ${#argv[@]} -gt 0 ]; then
+        (cd "$TMP_DIR/nat" && ./b "${argv[@]}") < "$TMP_DIR/in.txt" > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        local b_code=$?
+    else
+        (cd "$TMP_DIR/nat" && ./b) < "$TMP_DIR/in.txt" > "$TMP_DIR/b.out" 2> "$TMP_DIR/b.err"
+        local b_code=$?
+    fi
+    set -e
+
+    # 5. Compare stdout
+    if ! diff -u "$TMP_DIR/a.out" "$TMP_DIR/b.out" > "$TMP_DIR/diff.log"; then
+        echo "FAILED (stdout mismatch)"
+        cat "$TMP_DIR/diff.log"
+        failed=$((failed + 1))
+        return 1
+    fi
+
+    # 6. Compare exit code
+    if [ "$a_code" -ne "$b_code" ]; then
+        echo "FAILED (exit code mismatch: reference=$a_code, transpiled=$b_code)"
+        failed=$((failed + 1))
+        return 1
+    fi
+
+    echo "PASS"
+    passed=$((passed + 1))
+}
+
 run_negative_check_case() {
     local name="$1"
     local source_file="$2"
@@ -165,6 +225,19 @@ run_negative_check_case "batch_c2_sort_nonlist_err" "$REPO_DIR/tests/fixtures/ba
 run_oracle_case "batch_c2_review_oracle" "$REPO_DIR/tests/fixtures/batch_c2_review_oracle.meme"
 run_negative_check_case "batch_c2_json_map_bool_err" "$REPO_DIR/tests/fixtures/batch_c2_json_map_bool_err.meme"
 
+# 12. Batch C3 canonical examples & oracle/negative cases
+run_oracle_case "510_file_io_persistence" "/mnt/ssd/projects/meme/examples/advanced/510_file_io_persistence.meme"
+run_oracle_case "521_modules" "/mnt/ssd/projects/meme/examples/advanced/521_modules/main.meme"
+run_oracle_case "529_clock_and_env" "/mnt/ssd/projects/meme/examples/advanced/529_clock_and_env.meme"
+run_oracle_case "530_optional_file_io" "/mnt/ssd/projects/meme/examples/advanced/530_optional_file_io.meme"
+run_oracle_case "batch_c3_fs_ops" "$REPO_DIR/tests/fixtures/batch_c3_fs_ops.meme"
+run_oracle_case "batch_c3_fail" "$REPO_DIR/tests/fixtures/batch_c3_fail.meme"
+run_oracle_case "batch_c3_kw_funcs" "$REPO_DIR/tests/fixtures/batch_c3_kw_funcs.meme"
+run_oracle_case "batch_c3_review_fixes" "$REPO_DIR/tests/fixtures/batch_c3_review_fixes.meme"
+run_negative_check_case "batch_c3_fail_nonstring_err" "$REPO_DIR/tests/fixtures/batch_c3_fail_nonstring_err.meme"
+run_negative_check_case "batch_c3_env_nonstring_err" "$REPO_DIR/tests/fixtures/batch_c3_env_nonstring_err.meme"
+run_negative_check_case "batch_c3_fs_nonstring_err" "$REPO_DIR/tests/fixtures/batch_c3_fs_nonstring_err.meme"
+
 echo -n "Running native regression test: batch_c2_review_native ... "
 "$TRANSPILER_BIN" transpile "$REPO_DIR/tests/fixtures/batch_c2_review_native.meme" -o "$TMP_DIR/rev_nat.c"
 gcc -O2 "$TMP_DIR/rev_nat.c" -lm -o "$TMP_DIR/rev_nat"
@@ -187,37 +260,124 @@ else
     passed=$((passed + 1))
 fi
 
-# 12. Security audit regressions (injection rejection, JSON bounds, symlink refusal)
+# 13. Security audit regressions & Batch C3 review native checks (C11 trigraphs, keyword calls, symlink/FS hardening)
 run_negative_check_case "security_read_json_inj" "$REPO_DIR/tests/fixtures/security_read_json_inj.meme"
 run_negative_check_case "security_empty_coll_inj" "$REPO_DIR/tests/fixtures/security_empty_coll_inj.meme"
 run_oracle_case "security_json_bounds" "$REPO_DIR/tests/fixtures/security_json_bounds.meme"
 rm -f "$TMP_DIR"/sec_*.json
 
-# Runtime symlink refusal check on transpiled binary (write file, write json, dangling symlink)
+echo -n "Running native C11 regression test: batch_c3_review_native ... "
+cat > "$TMP_DIR/c3_rev_nat.meme" <<'EOF'
+function join(a: String, b: String) -> String:
+    return a + ":" + b
+
+function format(n: Int) -> String:
+    return "#" + text of n
+
+define epfx: String as "MEME_"
+define env_miss: String as environment variable "MEME_C3_MISS_A" or else environment variable (epfx + "C3_MISS_B") or else "chained_ok"
+print env_miss
+
+if join("a", "b") starts with "a":
+    print "starts_ok"
+
+print join("a", "b") + "|" + join ["c", "d"] with ","
+print format(7) + " " + format 3.14159 with 2 decimals
+define trig: String as "??/" + "plain"
+print trig
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/c3_rev_nat.meme" -o "$TMP_DIR/c3_rev_nat.c"
+gcc -std=c11 -O2 "$TMP_DIR/c3_rev_nat.c" -lm -o "$TMP_DIR/c3_rev_nat"
+"$TMP_DIR/c3_rev_nat" > "$TMP_DIR/c3_rev_nat.out"
+cat > "$TMP_DIR/c3_rev_nat.exp" <<'EOF'
+chained_ok
+starts_ok
+a:b|c,d
+#7 3.14
+??/plain
+EOF
+if ! diff -u "$TMP_DIR/c3_rev_nat.exp" "$TMP_DIR/c3_rev_nat.out" > "$TMP_DIR/diff.log"; then
+    echo "FAILED (stdout mismatch)"
+    cat "$TMP_DIR/diff.log"
+    failed=$((failed + 1))
+else
+    echo "PASS"
+    passed=$((passed + 1))
+fi
+
+# Runtime symlink & filesystem hardening check on transpiled C binary
 cat > "$TMP_DIR/sec_sym.meme" <<'EOF'
 record Item:
     name: String
 
 define cmd: String as argument 1
+define cwd: String as current directory
 if cmd == "write":
     write file "sec_link.txt" with "pwned"
+else if cmd == "append":
+    append "pwned" to file "sec_link.txt"
+else if cmd == "copy":
+    copy file "sec_payload.txt" to "sec_link.txt"
+else if cmd == "move":
+    move file "sec_payload.txt" to "sec_link.txt"
+else if cmd == "rename":
+    rename file "sec_rn_src.txt" to "sec_link.txt"
 else if cmd == "json":
     write Item(name="pwned") as json to file "sec_link.txt"
-else if cmd == "dangling":
+else if cmd == "dangling_write":
     write file "sec_dangling.txt" with "pwned"
+else if cmd == "dangling_append":
+    append "pwned" to file "sec_dangling.txt"
+else if cmd == "dangling_copy":
+    copy file "sec_payload.txt" to "sec_dangling.txt"
+else if cmd == "rename_sep_dotdot":
+    rename file "sec_rn_src.txt" to "../sec_escaped.txt"
+else if cmd == "rename_sep_abs":
+    rename file "sec_rn_src.txt" to "/tmp/sec_abs_escaped.txt"
+else if cmd == "rename_sep_slash":
+    rename file "sec_rn_src.txt" to "sub/sec_slash.txt"
+else if cmd == "mkdir_file":
+    create directory "sec_victim.txt"
+else if cmd == "mkdir_symlink":
+    create directory "sec_dir_link"
+else if cmd == "ancestor_write":
+    write file "sec_dir_link/escaped.txt" with "pwned"
+else if cmd == "ancestor_append":
+    append "pwned" to file "sec_dir_link/escaped.txt"
+else if cmd == "delete_link":
+    delete file "sec_link.txt"
+else if cmd == "delete_ancestor":
+    delete file "sec_dir_link/inside.txt"
+else if cmd == "abs_ancestor_write":
+    write file cwd + "/sec_dir_link/escaped.txt" with "pwned"
+else if cmd == "abs_ancestor_append":
+    append "pwned" to file cwd + "/sec_dir_link/escaped.txt"
+else if cmd == "abs_ancestor_copy":
+    copy file "sec_payload.txt" to cwd + "/sec_dir_link/escaped.txt"
+else if cmd == "abs_ancestor_move":
+    move file "sec_payload.txt" to cwd + "/sec_dir_link/escaped.txt"
+else if cmd == "abs_ancestor_mkdir":
+    create directory cwd + "/sec_dir_link/escaped_dir"
+else if cmd == "abs_ancestor_delete":
+    delete file cwd + "/sec_dir_link/inside.txt"
 EOF
 "$TRANSPILER_BIN" transpile "$TMP_DIR/sec_sym.meme" -o "$TMP_DIR/sec_sym.c"
-gcc -O2 "$TMP_DIR/sec_sym.c" -lm -o "$TMP_DIR/sec_sym"
+gcc -std=c11 -O2 "$TMP_DIR/sec_sym.c" -lm -o "$TMP_DIR/sec_sym"
+mkdir -p "$TMP_DIR/sec_real_dir"
 echo -n "SAFE_TARGET" > "$TMP_DIR/sec_victim.txt"
+echo -n "KEEP_ME" > "$TMP_DIR/sec_real_dir/inside.txt"
+echo -n "pwned" > "$TMP_DIR/sec_payload.txt"
+echo -n "rn_orig" > "$TMP_DIR/sec_rn_src.txt"
 ln -sf "$TMP_DIR/sec_victim.txt" "$TMP_DIR/sec_link.txt"
 ln -sf "$TMP_DIR/sec_missing_target.txt" "$TMP_DIR/sec_dangling.txt"
-for op in write json dangling; do
+ln -sfn "$TMP_DIR/sec_real_dir" "$TMP_DIR/sec_dir_link"
+for op in write append copy move rename json dangling_write dangling_append dangling_copy rename_sep_dotdot rename_sep_abs rename_sep_slash mkdir_file mkdir_symlink ancestor_write ancestor_append delete_link delete_ancestor abs_ancestor_write abs_ancestor_append abs_ancestor_copy abs_ancestor_move abs_ancestor_mkdir abs_ancestor_delete; do
     echo -n "Running symlink security test ($op) ... "
     set +e
     (cd "$TMP_DIR" && ./sec_sym "$op") >/dev/null 2>&1
     rc=$?
     set -e
-    if [ "$rc" -eq 0 ] || [ "$(cat "$TMP_DIR/sec_victim.txt")" != "SAFE_TARGET" ] || [ -e "$TMP_DIR/sec_missing_target.txt" ]; then
+    if [ "$rc" -eq 0 ] || [ "$(cat "$TMP_DIR/sec_victim.txt")" != "SAFE_TARGET" ] || [ "$(cat "$TMP_DIR/sec_real_dir/inside.txt")" != "KEEP_ME" ] || [ ! -L "$TMP_DIR/sec_link.txt" ] || [ -e "$TMP_DIR/sec_missing_target.txt" ] || [ -e "$TMP_DIR/sec_real_dir/escaped.txt" ] || [ -e "$TMP_DIR/sec_real_dir/escaped_dir" ] || [ ! -f "$TMP_DIR/sec_payload.txt" ] || [ ! -f "$TMP_DIR/sec_rn_src.txt" ]; then
         echo "FAILED ($op rc=$rc)"
         failed=$((failed + 1))
     else
@@ -225,6 +385,222 @@ for op in write json dangling; do
         passed=$((passed + 1))
     fi
 done
+
+# 14. Wave S1: Subprocess Execution and Process Control
+run_oracle_case_stdin "542_subprocess_and_process_control" "/mnt/ssd/projects/meme/examples/advanced/542_subprocess_and_process_control.meme" ""
+run_oracle_case_stdin "wave_s1_process" "$REPO_DIR/tests/fixtures/wave_s1_process.meme" ""
+run_oracle_case_stdin "wave_s1_cwd_env_stdin" "$REPO_DIR/tests/fixtures/wave_s1_cwd_env_stdin.meme" "alpha\r\n\nbeta"
+run_oracle_case_stdin "wave_s1_record_only" "$REPO_DIR/tests/fixtures/wave_s1_record_only.meme" ""
+run_oracle_case_stdin "wave_s1_interactive_stdin" "$REPO_DIR/tests/fixtures/wave_s1_interactive_stdin.meme" "one\ntwo\nthree\n"
+
+run_negative_check_case "wave_s1_redefine_process_result_err" "$REPO_DIR/tests/fixtures/wave_s1_redefine_process_result_err.meme"
+run_negative_check_case "wave_s1_redefine_mod_err" "$REPO_DIR/tests/fixtures/wave_s1_redefine_mod_err/main.meme"
+run_negative_check_case "wave_s1_bad_argv_err" "$REPO_DIR/tests/fixtures/wave_s1_bad_argv_err.meme"
+run_negative_check_case "wave_s1_bad_interactive_err" "$REPO_DIR/tests/fixtures/wave_s1_bad_interactive_err.meme"
+run_negative_check_case "wave_s1_bad_setenv_err" "$REPO_DIR/tests/fixtures/wave_s1_bad_setenv_err.meme"
+run_negative_check_case "wave_s1_bad_chdir_err" "$REPO_DIR/tests/fixtures/wave_s1_bad_chdir_err.meme"
+run_negative_check_case "wave_s1_bad_readline_err" "$REPO_DIR/tests/fixtures/wave_s1_bad_readline_err.meme"
+
+# Verify GCC -std=c11 -Wall -Wextra cleanliness on Wave S1 transpiled C11 output
+for wf in wave_s1_process wave_s1_cwd_env_stdin wave_s1_record_only; do
+    echo -n "Running C11 -Wall -Wextra check ($wf) ... "
+    "$TRANSPILER_BIN" transpile "$REPO_DIR/tests/fixtures/$wf.meme" -o "$TMP_DIR/${wf}_wall.c"
+    wall_err=$(gcc -std=c11 -fsyntax-only -Wall -Wextra "$TMP_DIR/${wf}_wall.c" 2>&1 || true)
+    if ! gcc -std=c11 -fsyntax-only -Wall -Wextra "$TMP_DIR/${wf}_wall.c" 2>/dev/null || [ -n "$wall_err" ]; then
+        echo "FAILED"
+        echo "$wall_err"
+        failed=$((failed + 1))
+    else
+        echo "PASS"
+        passed=$((passed + 1))
+    fi
+done
+
+# Verify runtime fatal error stream & exit 1 parity for change directory / set environment variable
+cat > "$TMP_DIR/s1_fatal.meme" <<'EOF'
+define mode: String as argument 1
+if mode == "cd_missing":
+    change directory "/nonexistent/wave_s1_fatal_dir"
+else if mode == "cd_blank":
+    change directory "   "
+else if mode == "env_eq":
+    set environment variable "BAD=KEY" to "val"
+else if mode == "env_empty":
+    set environment variable "" to "val"
+EOF
+"$MEME_BIN" compile "$TMP_DIR/s1_fatal.meme" --provider heuristic --target c -o "$TMP_DIR/s1_fatal_ref.c"
+gcc -std=c11 -O2 "$TMP_DIR/s1_fatal_ref.c" -lm -o "$TMP_DIR/s1_fatal_ref"
+"$TRANSPILER_BIN" transpile "$TMP_DIR/s1_fatal.meme" -o "$TMP_DIR/s1_fatal_nat.c"
+gcc -std=c11 -O2 "$TMP_DIR/s1_fatal_nat.c" -lm -o "$TMP_DIR/s1_fatal_nat"
+for fmode in cd_missing cd_blank env_eq env_empty; do
+    echo -n "Running Wave S1 fatal diagnostic parity ($fmode) ... "
+    set +e
+    "$TMP_DIR/s1_fatal_ref" "$fmode" > "$TMP_DIR/fref.out" 2> "$TMP_DIR/fref.err"
+    rc_ref=$?
+    "$TMP_DIR/s1_fatal_nat" "$fmode" > "$TMP_DIR/fnat.out" 2> "$TMP_DIR/fnat.err"
+    rc_nat=$?
+    set -e
+    if [ "$rc_ref" -ne 1 ] || [ "$rc_nat" -ne 1 ] || ! diff -u "$TMP_DIR/fref.out" "$TMP_DIR/fnat.out" > "$TMP_DIR/fdiff.log" || [ -s "$TMP_DIR/fnat.err" ]; then
+        echo "FAILED ($fmode rc_ref=$rc_ref rc_nat=$rc_nat)"
+        cat "$TMP_DIR/fdiff.log" "$TMP_DIR/fnat.err"
+        failed=$((failed + 1))
+    else
+        echo "PASS"
+        passed=$((passed + 1))
+    fi
+done
+
+# 15. Batch 4 Remediation Tests: unbuffered stdin (>5000B), .slice member, module symlinks, gated headers, FIFO JSON, trigraphs
+cat > "$TMP_DIR/b4_mixed_stdin.meme" <<'EOF'
+define long_line: String as read String
+define long_len: Int as length of string long_line
+print long_len
+print char at 0 of long_line
+print char at (long_len - 1) of long_line
+define line2: String as read line or else "NO_LINE2"
+print line2
+define rc_opt: Optional<Int> as run interactive ["sh", "-c", "IFS= read -r child_l; echo child:$child_l"]
+if rc_opt is not nothing:
+    print value of rc_opt
+define line4: String as read line or else "EOF_LINE4"
+print line4
+define eof_s: String as read String
+print "eof_len=" + text of (length of string eof_s)
+EOF
+b4_long=$(printf '%5500s' '' | tr ' ' 'A')
+run_oracle_case_stdin "b4_mixed_stdin" "$TMP_DIR/b4_mixed_stdin.meme" "${b4_long}\nsecond_line\nthird_for_child\nfourth_after_child\n"
+
+cat > "$TMP_DIR/b4_slice_member.meme" <<'EOF'
+record Cfg:
+    slice: String
+
+define cfg: Cfg as Cfg(slice="init.txt")
+set cfg.slice to slice "xxb4_slice_out.txt" from 2 to 18
+write file "b4_src.txt" with "hello-slice"
+copy file "b4_src.txt" to cfg.slice
+append "!" to file cfg.slice
+define items: List<String> as empty List<String>
+add cfg.slice to items
+define alt: Cfg as Cfg(slice="unused.txt")
+set alt.slice to "b4_mv_dst.txt"
+move file cfg.slice to alt.slice
+define got: String as read string from file alt.slice
+print items[0] + ":" + got
+EOF
+run_oracle_case "b4_slice_member" "$TMP_DIR/b4_slice_member.meme"
+
+cat > "$TMP_DIR/b4_trigraphs.meme" <<'EOF'
+define a: String as "??/??!??=??(??)"
+define b: String as "line1\t\"quote\"\\slash\n"
+print a
+print b
+EOF
+run_oracle_case "b4_trigraphs" "$TMP_DIR/b4_trigraphs.meme"
+echo -n "Running Batch 4 trigraphs C11 -trigraphs -Wall -Wextra -Werror check ... "
+"$TRANSPILER_BIN" transpile "$TMP_DIR/b4_trigraphs.meme" -o "$TMP_DIR/b4_tri.c"
+if ! grep -qF '??' "$TMP_DIR/b4_tri.c" && gcc -std=c11 -trigraphs -Wall -Wextra -Werror -Wno-unused-function "$TMP_DIR/b4_tri.c" -o "$TMP_DIR/b4_tri_bin" -lm && [ "$("$TMP_DIR/b4_tri_bin" | head -n 1)" = "??/??!??=??(??)" ]; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+mkdir -p "$TMP_DIR/b4_sym_mods/real_sub"
+cat > "$TMP_DIR/b4_sym_mods/real_mod.meme" <<'EOF'
+function greet() -> String:
+    return "hi"
+EOF
+cat > "$TMP_DIR/b4_sym_mods/real_sub/sub_mod.meme" <<'EOF'
+function greet() -> String:
+    return "sub_hi"
+EOF
+cat > "$TMP_DIR/b4_sym_mods/real_sub/main_dir.meme" <<'EOF'
+use sub_mod
+print greet()
+EOF
+ln -sf "$TMP_DIR/b4_sym_mods/real_mod.meme" "$TMP_DIR/b4_sym_mods/sym_mod.meme"
+ln -sfn "$TMP_DIR/b4_sym_mods/real_sub" "$TMP_DIR/b4_sym_mods/sym_sub"
+cat > "$TMP_DIR/b4_sym_mods/main_file.meme" <<'EOF'
+use sym_mod
+print greet()
+EOF
+for mod_entry in "$TMP_DIR/b4_sym_mods/main_file.meme" "$TMP_DIR/b4_sym_mods/sym_sub/main_dir.meme"; do
+    mod_label=$(basename "$(dirname "$mod_entry")")/$(basename "$mod_entry")
+    for subcmd in check transpile; do
+        echo -n "Running Batch 4 module symlink rejection ($mod_label/$subcmd) ... "
+        set +e
+        if [ "$subcmd" = "transpile" ]; then
+            "$TRANSPILER_BIN" transpile "$mod_entry" -o "$TMP_DIR/b4_sym_mods/out.c" > "$TMP_DIR/b4_mod.out" 2> "$TMP_DIR/b4_mod.err"
+        else
+            "$TRANSPILER_BIN" check "$mod_entry" > "$TMP_DIR/b4_mod.out" 2> "$TMP_DIR/b4_mod.err"
+        fi
+        mod_rc=$?
+        set -e
+        if [ "$mod_rc" -ne 0 ] && grep -qi "symlinked module" "$TMP_DIR/b4_mod.out" "$TMP_DIR/b4_mod.err"; then
+            echo "PASS"
+            passed=$((passed + 1))
+        else
+            echo "FAILED ($mod_label/$subcmd rc=$mod_rc)"
+            cat "$TMP_DIR/b4_mod.out" "$TMP_DIR/b4_mod.err"
+            failed=$((failed + 1))
+        fi
+    done
+done
+echo -n "Running Batch 4 relative module symlink dir rejection ... "
+set +e
+(cd "$TMP_DIR/b4_sym_mods" && "$TRANSPILER_BIN" transpile "sym_sub/main_dir.meme" -o "$TMP_DIR/b4_sym_mods/out_rel.c") > "$TMP_DIR/b4_mod.out" 2> "$TMP_DIR/b4_mod.err"
+mod_rel_rc=$?
+set -e
+if [ "$mod_rel_rc" -ne 0 ] && grep -qi "symlinked module" "$TMP_DIR/b4_mod.out" "$TMP_DIR/b4_mod.err"; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED (rel rc=$mod_rel_rc)"
+    cat "$TMP_DIR/b4_mod.out" "$TMP_DIR/b4_mod.err"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Batch 4 gated headers check ... "
+"$TRANSPILER_BIN" transpile "/mnt/ssd/projects/meme/examples/hello.meme" -o "$TMP_DIR/b4_plain.c"
+if ! grep -q -E '<poll\.h>|<signal\.h>|<sys/wait\.h>' "$TMP_DIR/b4_plain.c" && grep -q '<poll\.h>' "$TMP_DIR/wave_s1_process_wall.c" && grep -q '<signal\.h>' "$TMP_DIR/wave_s1_process_wall.c" && grep -q '<sys/wait\.h>' "$TMP_DIR/wave_s1_process_wall.c"; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Batch 4 FIFO JSON rejection test ... "
+mkdir -p "$TMP_DIR/b4_fifo"
+mkfifo "$TMP_DIR/b4_fifo/fifo.json"
+cat > "$TMP_DIR/b4_fifo_test.meme" <<'EOF'
+record Item:
+    name: String
+
+define mode: String as argument 1
+if mode == "rec_opt":
+    define r: Item as read json record Item from file "fifo.json" or else Item(name="fallback")
+    print r.name
+else:
+    define xs: List<String> as read json file "fifo.json" as List<String>
+    print length of xs
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/b4_fifo_test.meme" -o "$TMP_DIR/b4_fifo/a.c"
+gcc -std=c11 -O2 "$TMP_DIR/b4_fifo/a.c" -lm -o "$TMP_DIR/b4_fifo/a"
+set +e
+fifo_out=$(cd "$TMP_DIR/b4_fifo" && timeout 3 ./a rec_opt 2>&1)
+fifo_rc1=$?
+(cd "$TMP_DIR/b4_fifo" && timeout 3 ./a tok_arr) >/dev/null 2>&1
+fifo_rc2=$?
+set -e
+if [ "$fifo_rc1" -eq 0 ] && [ "$fifo_out" = "fallback" ] && [ "$fifo_rc2" -ne 0 ] && [ "$fifo_rc2" -ne 124 ]; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED (rc1=$fifo_rc1 out=$fifo_out rc2=$fifo_rc2)"
+    failed=$((failed + 1))
+fi
 
 echo ""
 echo "=== Summary ==="

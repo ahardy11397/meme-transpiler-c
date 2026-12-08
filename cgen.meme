@@ -31,19 +31,36 @@ record StmtResult:
 record ModuleCollector:
     visited: List<String>
     order: List<String>
+    error: String
+    error_line: Int
 
 record TypeCollectResult:
     types: List<String>
     symbols: List<VarSymbol>
     json_recs: List<String>
 
-function collect_modules_step(mod_path: String, col: ModuleCollector) -> ModuleCollector:
+record ProcessUsage:
+    has_process_result: Bool
+    uses_run_cmd: Bool
+    uses_run_inter: Bool
+    uses_cur_dir: Bool
+    uses_chg_dir: Bool
+    uses_set_env: Bool
+    uses_rl_opt: Bool
+    uses_input: Bool
+
+function collect_modules_step(mod_path: String, col: ModuleCollector, depth: Int) -> ModuleCollector:
+    if length of string col.error > 0:
+        return col
+    if depth >= 64:
+        return ModuleCollector(visited=col.visited, order=col.order, error="module import depth exceeded limit", error_line=1)
+    define norm_p: String as normalize_file_path(mod_path)
     for each v in col.visited:
-        if v == mod_path:
+        if v == norm_p:
             return col
     define new_visited: List<String> as col.visited
-    append mod_path to new_visited
-    define cur_col: ModuleCollector as ModuleCollector(visited=new_visited, order=col.order)
+    append norm_p to new_visited
+    define cur_col: ModuleCollector as ModuleCollector(visited=new_visited, order=col.order, error="", error_line=0)
 
     define m_opt: Optional<Node> as parse_file(mod_path)
     if m_opt is not nothing:
@@ -56,14 +73,20 @@ function collect_modules_step(mod_path: String, col: ModuleCollector) -> ModuleC
                     define ch: String as char at i of s.value
                     if ch != " ":
                         set m_name to m_name + ch
+                if m_name starts with "/":
+                    return ModuleCollector(visited=cur_col.visited, order=cur_col.order, error="construct 'absolute use' is outside the transpiler subset", error_line=s.line)
                 if not is_valid_module_name(m_name):
-                    continue
+                    return ModuleCollector(visited=cur_col.visited, order=cur_col.order, error="invalid module path: " + m_name, error_line=s.line)
                 define child_path: String as resolve_module_path(m_dir, m_name)
-                set cur_col to collect_modules_step(child_path, cur_col)
+                if is_symlink_path(child_path):
+                    return ModuleCollector(visited=cur_col.visited, order=cur_col.order, error="Refusing to import symlinked module: " + m_name, error_line=s.line)
+                set cur_col to collect_modules_step(child_path, cur_col, depth + 1)
+                if length of string cur_col.error > 0:
+                    return cur_col
 
     define final_order: List<String> as cur_col.order
     append mod_path to final_order
-    return ModuleCollector(visited=cur_col.visited, order=final_order)
+    return ModuleCollector(visited=cur_col.visited, order=final_order, error="", error_line=0)
 
 function is_c_keyword(name: String) -> Bool:
     if name == "auto" or name == "break" or name == "case" or name == "char" or name == "const":
@@ -83,6 +106,12 @@ function is_c_keyword(name: String) -> Bool:
     if name == "stdin" or name == "stdout" or name == "stderr" or name == "exit" or name == "free":
         return true
     if name == "malloc" or name == "realloc" or name == "calloc" or name == "abs" or name == "div" or name == "rand":
+        return true
+    if name == "read" or name == "write" or name == "remove" or name == "rename" or name == "open" or name == "close":
+        return true
+    if name == "stat" or name == "time" or name == "index" or name == "link" or name == "unlink" or name == "signal":
+        return true
+    if name == "printf" or name == "puts" or name == "strlen" or name == "strcmp":
         return true
     return false
 
@@ -262,23 +291,136 @@ function to_lower(s: String) -> String:
             set out to out + ch
     return out
 
+function hex_byte(n: Int) -> String:
+    define digits: String as "0123456789abcdef"
+    define v: Int as n
+    if v < 0:
+        set v to 0
+    if v > 255:
+        set v to v % 256
+    define hi: Int as 0
+    while v >= 16:
+        set hi to hi + 1
+        set v to v - 16
+    return (char at hi of digits) + (char at v of digits)
+
+function is_hex_digit(ch: String) -> Bool:
+    if length of string ch != 1:
+        return false
+    define c: Int as number of ch
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+
 function escape_c_str(val: String) -> String:
     define out: String as "\""
+    define prev_q: Bool as false
     for i from 0 to length of string val - 1:
         define ch: String as char at i of val
         if ch == "\\":
             set out to out + "\\\\"
+            set prev_q to false
         else if ch == "\"":
             set out to out + "\\\""
+            set prev_q to false
         else if ch == "\n":
             set out to out + "\\n"
+            set prev_q to false
         else if ch == "\r":
             set out to out + "\\r"
+            set prev_q to false
         else if ch == "\t":
             set out to out + "\\t"
+            set prev_q to false
+        else if ch == "?":
+            if prev_q:
+                set out to out + "\\?"
+            else:
+                set out to out + "?"
+            set prev_q to true
         else:
-            set out to out + ch
+            define code: Int as number of ch
+            if code >= 0 and code < 32:
+                set out to out + "\\x" + hex_byte(code) + "\"\""
+            else:
+                set out to out + ch
+            set prev_q to false
     set out to out + "\""
+    return out
+
+function sanitize_c_string_literal(raw: String) -> String:
+    define n: Int as length of string raw
+    if n < 2 or not (raw starts with "\"") or not (raw ends with "\""):
+        return escape_c_str(raw)
+    define out: String as "\""
+    define prev_q: Bool as false
+    define i: Int as 1
+    while i <= n - 2:
+        define ch: String as char at i of raw
+        if ch == "\\":
+            if i + 1 > n - 2:
+                set out to out + "\\\\"
+                set prev_q to false
+                set i to i + 1
+            else:
+                define esc: String as char at (i + 1) of raw
+                if esc == "\\" or esc == "\"" or esc == "'" or esc == "n" or esc == "r" or esc == "t" or esc == "a" or esc == "b" or esc == "f" or esc == "v" or esc == "0":
+                    set out to out + "\\" + esc
+                    set prev_q to false
+                    set i to i + 2
+                else if esc == "?":
+                    set out to out + "\\?"
+                    set prev_q to true
+                    set i to i + 2
+                else if esc == "x" and i + 3 <= n - 2 and is_hex_digit(char at (i + 2) of raw) and is_hex_digit(char at (i + 3) of raw):
+                    set out to out + "\\x" + (char at (i + 2) of raw) + (char at (i + 3) of raw) + "\"\""
+                    set prev_q to false
+                    set i to i + 4
+                else:
+                    set out to out + "\\\\"
+                    set prev_q to false
+                    set i to i + 1
+        else if ch == "\r":
+            set out to out + "\\r"
+            set prev_q to false
+            set i to i + 1
+        else if ch == "\n":
+            set out to out + "\\n"
+            set prev_q to false
+            set i to i + 1
+        else if ch == "\t":
+            set out to out + "\\t"
+            set prev_q to false
+            set i to i + 1
+        else if ch == "\"":
+            set out to out + "\\\""
+            set prev_q to false
+            set i to i + 1
+        else if ch == "?":
+            if prev_q:
+                set out to out + "\\?"
+            else:
+                set out to out + "?"
+            set prev_q to true
+            set i to i + 1
+        else:
+            define code: Int as number of ch
+            if code >= 0 and code < 32:
+                set out to out + "\\x" + hex_byte(code) + "\"\""
+            else:
+                set out to out + ch
+            set prev_q to false
+            set i to i + 1
+    set out to out + "\""
+    return out
+
+function emit_checked_grow(cap_expr: String, data_expr: String, elem_type: String, pad: String) -> List<String>:
+    define out: List<String> as empty List<String>
+    append pad + "if (" + cap_expr + " > INT64_MAX / 2) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append pad + "int64_t ncap = " + cap_expr + " == 0 ? 4 : " + cap_expr + " * 2;" to out
+    append pad + "if ((uint64_t)ncap > (uint64_t)(SIZE_MAX / sizeof(" + elem_type + "))) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append pad + elem_type + "* nd = (" + elem_type + "*)realloc(" + data_expr + ", sizeof(" + elem_type + ") * (size_t)ncap);" to out
+    append pad + "if (!nd) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append pad + data_expr + " = nd;" to out
+    append pad + cap_expr + " = ncap;" to out
     return out
 
 function emit_list_struct(el_t: String) -> List<String>:
@@ -391,8 +533,8 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "static inline void _meme_list_" + m_type + "_append(meme_list_" + m_type + "* l, " + c_elem + " val) {" to out
     append "    _meme_list_" + m_type + "_detach(l);" to out
     append "    if (l->len >= l->cap) {" to out
-    append "        l->cap = l->cap == 0 ? 4 : l->cap * 2;" to out
-    append "        l->data = (" + c_elem + "*)realloc(l->data, sizeof(" + c_elem + ") * l->cap);" to out
+    for each gl in emit_checked_grow("l->cap", "l->data", c_elem, "        "):
+        append gl to out
     append "        if (!l->rc) {" to out
     append "            l->rc = (int64_t*)malloc(sizeof(int64_t));" to out
     append "            if (!l->rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
@@ -406,8 +548,8 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "    if (idx < 0) idx = 0;" to out
     append "    if (idx > l->len) idx = l->len;" to out
     append "    if (l->len >= l->cap) {" to out
-    append "        l->cap = l->cap == 0 ? 4 : l->cap * 2;" to out
-    append "        l->data = (" + c_elem + "*)realloc(l->data, sizeof(" + c_elem + ") * l->cap);" to out
+    for each gl in emit_checked_grow("l->cap", "l->data", c_elem, "        "):
+        append gl to out
     append "        if (!l->rc) {" to out
     append "            l->rc = (int64_t*)malloc(sizeof(int64_t));" to out
     append "            if (!l->rc) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
@@ -487,7 +629,9 @@ function emit_list_body(el_t: String, records: List<RecordDef>) -> List<String>:
         append "static inline void _meme_list_" + m_type + "_sort(meme_list_" + m_type + "* l, bool desc) {" to out
         append "    if (l->len <= 1) return;" to out
         append "    _meme_list_" + m_type + "_detach(l);" to out
-        append "    " + c_elem + "* temp = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * l->len);" to out
+        append "    if ((uint64_t)l->len > (uint64_t)(SIZE_MAX / sizeof(" + c_elem + "))) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+        append "    " + c_elem + "* temp = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * (size_t)l->len);" to out
+        append "    if (!temp) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
         append "    _meme_merge_sort_" + m_type + "(l->data, temp, 0, l->len - 1, desc);" to out
         append "    free(temp);" to out
         append "}" to out
@@ -576,8 +720,8 @@ function emit_set_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "    if (idx >= 0) return;" to out
     append "    int64_t ins = -1 - idx;" to out
     append "    if (s->len >= s->cap) {" to out
-    append "        s->cap = s->cap == 0 ? 4 : s->cap * 2;" to out
-    append "        s->data = (" + c_elem + "*)realloc(s->data, sizeof(" + c_elem + ") * s->cap);" to out
+    for each gl in emit_checked_grow("s->cap", "s->data", c_elem, "        "):
+        append gl to out
     append "    }" to out
     append "    for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];" to out
     append "    s->data[ins] = val;" to out
@@ -596,7 +740,9 @@ function emit_set_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "    meme_set_" + m_type + " res;" to out
     append "    res.len = s.len;" to out
     append "    res.cap = s.len > 0 ? s.len : 4;" to out
-    append "    res.data = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * res.cap);" to out
+    append "    if ((uint64_t)res.cap > (uint64_t)(SIZE_MAX / sizeof(" + c_elem + "))) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "    res.data = (" + c_elem + "*)malloc(sizeof(" + c_elem + ") * (size_t)res.cap);" to out
+    append "    if (!res.data) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
     if copy_call == "s.data[i]":
         append "    if (s.len > 0 && s.data) { memcpy(res.data, s.data, sizeof(" + c_elem + ") * s.len); }" to out
     else:
@@ -695,7 +841,9 @@ function emit_map_body(k_t: String, v_t: String, records: List<RecordDef>) -> Li
     append "    meme_map_" + m_type + " res;" to out
     append "    res.len = m.len;" to out
     append "    res.cap = m.len > 0 ? m.len : 4;" to out
-    append "    res.data = (meme_entry_" + m_type + "*)malloc(sizeof(meme_entry_" + m_type + ") * res.cap);" to out
+    append "    if ((uint64_t)res.cap > (uint64_t)(SIZE_MAX / sizeof(meme_entry_" + m_type + "))) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
+    append "    res.data = (meme_entry_" + m_type + "*)malloc(sizeof(meme_entry_" + m_type + ") * (size_t)res.cap);" to out
+    append "    if (!res.data) { printf(\"Error: out of memory\\n\"); exit(1); }" to out
     if k_copy == "m.data[i].key" and v_copy == "m.data[i].value":
         append "    if (m.len > 0 && m.data) { memcpy(res.data, m.data, sizeof(meme_entry_" + m_type + ") * m.len); }" to out
     else:
@@ -725,8 +873,8 @@ function emit_map_body(k_t: String, v_t: String, records: List<RecordDef>) -> Li
     append "    } else {" to out
     append "        int64_t ins = -1 - idx;" to out
     append "        if (m->len >= m->cap) {" to out
-    append "            m->cap = m->cap == 0 ? 4 : m->cap * 2;" to out
-    append "            m->data = (meme_entry_" + m_type + "*)realloc(m->data, sizeof(meme_entry_" + m_type + ") * m->cap);" to out
+    for each gl in emit_checked_grow("m->cap", "m->data", "meme_entry_" + m_type, "            "):
+        append gl to out
     append "        }" to out
     append "        for (int64_t i = m->len; i > ins; --i) m->data[i] = m->data[i - 1];" to out
     append "        m->data[ins].key = key;" to out
@@ -1432,7 +1580,7 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             set fval to fval + ".0"
         return ExprResult(code=fval, inferred_type="Float", error="", error_line=0)
     if ekind == "string":
-        return ExprResult(code=expr.value, inferred_type="String", error="", error_line=0)
+        return ExprResult(code=sanitize_c_string_literal(expr.value), inferred_type="String", error="", error_line=0)
     if ekind == "nothing":
         return ExprResult(code="{0}", inferred_type="Optional<unknown>", error="", error_line=0)
     if ekind == "empty":
@@ -1722,14 +1870,35 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 define s_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
                 if length of string s_res.error > 0:
                     return s_res
-                return ExprResult(code="__extension__ ({ int64_t _val; _meme_try_parse_int(" + s_res.code + ", &_val) ? _val : (" + r_res.code + "); })", inferred_type="Int", error="", error_line=0)
+                return ExprResult(code="__extension__ ({ int64_t _meme_val = 0; _meme_try_parse_int(" + s_res.code + ", &_meme_val) ? _meme_val : (" + r_res.code + "); })", inferred_type="Int", error="", error_line=0)
             if expr.children[0].kind == "builtin" and expr.children[0].value == "read_file" and expr.children[0].child is not nothing:
                 define p_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
                 if length of string p_res.error > 0:
                     return p_res
                 if expr.children[1].kind == "nothing" or r_res.code == "{0}" or rt == "nothing" or rt == "Optional<Void>":
                     return ExprResult(code="_meme_read_file_string_opt(" + p_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
-                return ExprResult(code="__extension__ ({ meme_opt_String _o = _meme_read_file_string_opt(" + p_res.code + "); _o.present ? _o.value : (" + r_res.code + "); })", inferred_type="String", error="", error_line=0)
+                return ExprResult(code="__extension__ ({ meme_opt_String _meme_o = _meme_read_file_string_opt(" + p_res.code + "); _meme_o.present ? _meme_o.value : (" + r_res.code + "); })", inferred_type="String", error="", error_line=0)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_file_lines" and expr.children[0].child is not nothing:
+                define p_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
+                if length of string p_res.error > 0:
+                    return p_res
+                if expr.children[1].kind == "nothing" or r_res.code == "{0}" or rt == "nothing" or rt == "Optional<Void>":
+                    return ExprResult(code="_meme_read_file_lines_opt(" + p_res.code + ")", inferred_type="Optional<List<String>>", error="", error_line=0)
+                define dflt_c: String as r_res.code
+                if expr.children[1].kind == "empty" or (expr.children[1].kind == "list" and length of expr.children[1].children == 0):
+                    set dflt_c to "_meme_list_String_new()"
+                return ExprResult(code="__extension__ ({ meme_opt_List_String _meme_o = _meme_read_file_lines_opt(" + p_res.code + "); _meme_o.present ? _meme_o.value : (" + dflt_c + "); })", inferred_type="List<String>", error="", error_line=0)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "env_var" and expr.children[0].child is not nothing:
+                define v_res: ExprResult as transpile_expr(value of expr.children[0].child, symbols, records, functions)
+                if length of string v_res.error > 0:
+                    return v_res
+                if expr.children[1].kind == "nothing" or r_res.code == "{0}" or rt == "nothing" or rt == "Optional<Void>":
+                    return ExprResult(code="_meme_env_var(" + v_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
+                return ExprResult(code="__extension__ ({ meme_opt_String _meme_o = _meme_env_var(" + v_res.code + "); _meme_o.present ? _meme_o.value : (" + r_res.code + "); })", inferred_type="String", error="", error_line=0)
+            if expr.children[0].kind == "builtin" and expr.children[0].value == "read_line_opt":
+                if expr.children[1].kind == "nothing" or r_res.code == "{0}" or rt == "nothing" or rt == "Optional<Void>":
+                    return ExprResult(code="_meme_read_line_opt(\"\")", inferred_type="Optional<String>", error="", error_line=0)
+                return ExprResult(code="__extension__ ({ meme_opt_String _meme_o = _meme_read_line_opt(\"\"); _meme_o.present ? _meme_o.value : (" + r_res.code + "); })", inferred_type="String", error="", error_line=0)
             if r_res.code == "{0}" or expr.children[1].kind == "nothing" or rt == "nothing" or rt == "Optional<Void>" or rt == "Optional<unknown>":
                 return ExprResult(code=l_res.code, inferred_type=lt, error="", error_line=0)
             define or_left: String as l_res.code
@@ -1743,13 +1912,14 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
                 set opt_elem to element_type_of(opt_inner.inferred_type)
             else:
                 set opt_elem to element_type_of(lt)
-            if opt_elem == "":
+            if opt_elem == "" or opt_elem == "unknown":
                 set opt_elem to rt
+            define c_opt_t: String as c_type("Optional<" + opt_elem + ">")
             if has_record(records, opt_elem):
                 set is_rec to true
             if is_rec:
-                return ExprResult(code="((" + or_left + ").present ? *((" + or_left + ").value) : (" + r_res.code + "))", inferred_type=opt_elem, error="", error_line=0)
-            return ExprResult(code="((" + or_left + ").present ? (" + or_left + ").value : (" + r_res.code + "))", inferred_type=opt_elem, error="", error_line=0)
+                return ExprResult(code="__extension__ ({ " + c_opt_t + " _meme_o = (" + or_left + "); _meme_o.present ? *(_meme_o.value) : (" + r_res.code + "); })", inferred_type=opt_elem, error="", error_line=0)
+            return ExprResult(code="__extension__ ({ " + c_opt_t + " _meme_o = (" + or_left + "); _meme_o.present ? _meme_o.value : (" + r_res.code + "); })", inferred_type=opt_elem, error="", error_line=0)
 
         if op == "starts with":
             return ExprResult(code="_meme_starts_with(" + l_res.code + ", " + r_res.code + ")", inferred_type="Bool", error="", error_line=0)
@@ -1995,6 +2165,54 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string p_res.error > 0:
                 return p_res
             return ExprResult(code="_meme_file_exists(" + p_res.code + ")", inferred_type="Bool", error="", error_line=0)
+        if bname == "read_file_lines":
+            if expr.child is nothing:
+                return ExprResult(code="_meme_list_String_new()", inferred_type="List<String>", error="", error_line=0)
+            define p_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string p_res.error > 0:
+                return p_res
+            return ExprResult(code="_meme_read_file_lines(" + p_res.code + ")", inferred_type="List<String>", error="", error_line=0)
+        if bname == "list_files":
+            if expr.child is nothing:
+                return ExprResult(code="_meme_list_String_new()", inferred_type="List<String>", error="", error_line=0)
+            define p_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string p_res.error > 0:
+                return p_res
+            return ExprResult(code="_meme_list_files(" + p_res.code + ")", inferred_type="List<String>", error="", error_line=0)
+        if bname == "env_var":
+            if expr.child is nothing:
+                return ExprResult(code="(meme_opt_String){0}", inferred_type="Optional<String>", error="", error_line=0)
+            define v_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string v_res.error > 0:
+                return v_res
+            return ExprResult(code="_meme_env_var(" + v_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
+        if bname == "current_epoch":
+            return ExprResult(code="(int64_t)time(NULL)", inferred_type="Int", error="", error_line=0)
+        if bname == "current_dir":
+            return ExprResult(code="_meme_current_dir()", inferred_type="String", error="", error_line=0)
+        if bname == "read_line_opt":
+            return ExprResult(code="_meme_read_line_opt(\"\")", inferred_type="Optional<String>", error="", error_line=0)
+        if bname == "run_command":
+            if expr.child is nothing:
+                return ExprResult(code="", inferred_type="unknown", error="missing argv in run_command", error_line=expr.line)
+            define a_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string a_res.error > 0:
+                return a_res
+            return ExprResult(code="_meme_run_command(" + a_res.code + ")", inferred_type="Optional<ProcessResult>", error="", error_line=0)
+        if bname == "run_interactive":
+            if expr.child is nothing:
+                return ExprResult(code="", inferred_type="unknown", error="missing argv in run_interactive", error_line=expr.line)
+            define a_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string a_res.error > 0:
+                return a_res
+            return ExprResult(code="_meme_run_interactive(" + a_res.code + ")", inferred_type="Optional<Int>", error="", error_line=0)
+        if bname == "try_change_dir":
+            if expr.child is nothing:
+                return ExprResult(code="", inferred_type="unknown", error="missing path in try_change_dir", error_line=expr.line)
+            define p_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string p_res.error > 0:
+                return p_res
+            return ExprResult(code="_meme_try_change_dir(" + p_res.code + ")", inferred_type="Bool", error="", error_line=0)
         if bname == "read String":
             return ExprResult(code="_meme_read_line(\"\")", inferred_type="String", error="", error_line=0)
         if bname == "read Int":
@@ -2083,6 +2301,75 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
         if length of string df_path.error > 0:
             return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=df_path.error, error_line=stmt.line)
         append pad + "_meme_delete_file(" + df_path.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "append-file":
+        if stmt.child is nothing or length of stmt.children == 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'append-file' missing operands", error_line=stmt.line)
+        define p_res: ExprResult as transpile_expr(stmt.children[0], symbols, records, functions)
+        if length of string p_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=p_res.error, error_line=stmt.line)
+        define c_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string c_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=c_res.error, error_line=stmt.line)
+        append pad + "_meme_append_file(" + p_res.code + ", " + c_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "copy-file" or skind == "move-file" or skind == "rename-file":
+        if stmt.child is nothing or length of stmt.children == 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct '" + skind + "' missing operands", error_line=stmt.line)
+        define s_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string s_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=s_res.error, error_line=stmt.line)
+        define d_res: ExprResult as transpile_expr(stmt.children[0], symbols, records, functions)
+        if length of string d_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=d_res.error, error_line=stmt.line)
+        define helper_fn: String as "_meme_copy_file"
+        if skind == "move-file":
+            set helper_fn to "_meme_move_file"
+        else if skind == "rename-file":
+            set helper_fn to "_meme_rename_file"
+        append pad + helper_fn + "(" + s_res.code + ", " + d_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "create-dir":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'create-dir' has no path", error_line=stmt.line)
+        define p_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string p_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=p_res.error, error_line=stmt.line)
+        append pad + "_meme_create_directory(" + p_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "change_dir":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'change_dir' has no path", error_line=stmt.line)
+        define p_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string p_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=p_res.error, error_line=stmt.line)
+        append pad + "_meme_change_dir(" + p_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "set_env_var":
+        if stmt.child is nothing or length of stmt.children == 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'set_env_var' missing operands", error_line=stmt.line)
+        define vn_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string vn_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=vn_res.error, error_line=stmt.line)
+        define val_res: ExprResult as transpile_expr(stmt.children[0], symbols, records, functions)
+        if length of string val_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=val_res.error, error_line=stmt.line)
+        append pad + "_meme_set_env_var(" + vn_res.code + ", " + val_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "fail":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'fail' has no message", error_line=stmt.line)
+        define m_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string m_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=m_res.error, error_line=stmt.line)
+        append pad + "printf(\"%s\\n\", _meme_fmt_string(" + m_res.code + "));" to out_lines
+        append pad + "exit(1);" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "record":
@@ -2801,6 +3088,8 @@ function collect_types_from_expr_typed(expr: Node, symbols: List<VarSymbol>, rec
         define inf: InferResult as infer_expr(expr, symbols, records, functions)
         if inf.inferred_type != "" and inf.inferred_type != "unknown" and inf.inferred_type != "Optional<Void>" and inf.inferred_type != "List<unknown>":
             set out to add_type_recursive(out, inf.inferred_type)
+    if ekind == "record_init":
+        set out to add_type_recursive(out, expr.value)
     if ekind == "empty_collection":
         define ts: String as expr.value
         define ts_ok: Bool as (ts starts with "List<" or ts starts with "Set<" or ts starts with "Map<")
@@ -2830,8 +3119,15 @@ function collect_types_from_expr_typed(expr: Node, symbols: List<VarSymbol>, rec
             if tname == "List<Int>" or tname == "List<Float>" or tname == "List<String>" or tname == "List<Bool>":
                 set out to add_type_recursive(out, tname)
                 set out to add_type_recursive(out, "Optional<" + tname + ">")
-        else if bname == "read_file":
+        else if bname == "read_file" or bname == "read_line_opt":
             set out to add_type_recursive(out, "Optional<String>")
+        else if bname == "run_command":
+            set out to add_type_recursive(out, "ProcessResult")
+            set out to add_type_recursive(out, "Optional<ProcessResult>")
+            set out to add_type_recursive(out, "List<String>")
+        else if bname == "run_interactive":
+            set out to add_type_recursive(out, "Optional<Int>")
+            set out to add_type_recursive(out, "List<String>")
     if expr.child is not nothing:
         set out to collect_types_from_expr_typed(value of expr.child, symbols, records, functions, out)
     for each c in expr.children:
@@ -3124,6 +3420,74 @@ function all_referenced_records_emitted(t: String, records: List<RecordDef>, emi
         return all_referenced_records_emitted(map_key_type_of(t), records, emitted) and all_referenced_records_emitted(map_val_type_of(t), records, emitted)
     return true
 
+function type_mentions_name(t: String, target: String) -> Bool:
+    define clean_t: String as trim t
+    if clean_t == target:
+        return true
+    if (clean_t starts with "List<" or clean_t starts with "Set<" or clean_t starts with "Optional<") and clean_t ends with ">":
+        return type_mentions_name(element_type_of(clean_t), target)
+    if clean_t starts with "Map<" and clean_t ends with ">":
+        return type_mentions_name(map_key_type_of(clean_t), target) or type_mentions_name(map_val_type_of(clean_t), target)
+    return false
+
+function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
+    define has_pr: Bool as u.has_process_result
+    define u_cmd: Bool as u.uses_run_cmd
+    define u_inter: Bool as u.uses_run_inter
+    define u_cur: Bool as u.uses_cur_dir
+    define u_chg: Bool as u.uses_chg_dir
+    define u_env: Bool as u.uses_set_env
+    define u_rl: Bool as u.uses_rl_opt
+    define u_inp: Bool as u.uses_input
+    define nkind: String as node.kind
+    if nkind == "type":
+        if not has_pr and type_mentions_name(node.value, "ProcessResult"):
+            set has_pr to true
+    else if nkind == "signature":
+        if not has_pr and node.value starts with "-> ":
+            define sig_len: Int as length of string node.value
+            if sig_len > 3 and type_mentions_name(slice node.value from 3 to sig_len, "ProcessResult"):
+                set has_pr to true
+    else if nkind == "define":
+        if not has_pr:
+            define cpos: Int as index of ": " in node.value
+            if cpos != -1:
+                define ann_t: String as slice node.value from cpos + 2 to length of string node.value
+                if type_mentions_name(ann_t, "ProcessResult"):
+                    set has_pr to true
+    else if nkind == "record_init":
+        if node.value == "ProcessResult":
+            set has_pr to true
+    else if nkind == "empty_collection":
+        if not has_pr and type_mentions_name(node.value, "ProcessResult"):
+            set has_pr to true
+    else if nkind == "builtin":
+        if node.value == "run_command":
+            set has_pr to true
+            set u_cmd to true
+        else if node.value == "run_interactive":
+            set u_inter to true
+        else if node.value == "current_dir":
+            set u_cur to true
+        else if node.value == "try_change_dir":
+            set u_chg to true
+        else if node.value == "read_line_opt":
+            set u_rl to true
+        else if node.value starts with "read ":
+            set u_inp to true
+        else if node.value == "read_json_record: ProcessResult" or node.value == "read_json_records: ProcessResult":
+            set has_pr to true
+    else if nkind == "change_dir":
+        set u_chg to true
+    else if nkind == "set_env_var":
+        set u_env to true
+    define cur: ProcessUsage as ProcessUsage(has_process_result=has_pr, uses_run_cmd=u_cmd, uses_run_inter=u_inter, uses_cur_dir=u_cur, uses_chg_dir=u_chg, uses_set_env=u_env, uses_rl_opt=u_rl, uses_input=u_inp)
+    if node.child is not nothing:
+        set cur to scan_node_process_usage(value of node.child, cur)
+    for each ch in node.children:
+        set cur to scan_node_process_usage(ch, cur)
+    return cur
+
 function transpile_file_to_result(path: String) -> TranspileResult:
     define root_opt: Optional<Node> as parse_file(path)
     if root_opt is nothing:
@@ -3161,10 +3525,13 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     append "List<String>" to all_types
     append "List<Bool>" to all_types
     append "Optional<String>" to all_types
+    append "Optional<List<String>>" to all_types
 
     define parent_dir: String as get_parent_dir(path)
-    define init_col: ModuleCollector as ModuleCollector(visited=empty List<String>, order=empty List<String>)
-    define full_col: ModuleCollector as collect_modules_step(path, init_col)
+    define init_col: ModuleCollector as ModuleCollector(visited=empty List<String>, order=empty List<String>, error="", error_line=0)
+    define full_col: ModuleCollector as collect_modules_step(path, init_col, 0)
+    if length of string full_col.error > 0:
+        return TranspileResult(c_source="", used_modules=empty List<String>, error=full_col.error, error_line=full_col.error_line)
 
     define norm_root: String as normalize_file_path(path)
     for each m_path in full_col.order:
@@ -3180,6 +3547,14 @@ function transpile_file_to_result(path: String) -> TranspileResult:
             define m_node_opt: Optional<Node> as parse_file(m_path)
             if m_node_opt is not nothing:
                 append value of m_node_opt to parsed_roots
+
+    define p_usage: ProcessUsage as ProcessUsage(has_process_result=false, uses_run_cmd=false, uses_run_inter=false, uses_cur_dir=false, uses_chg_dir=false, uses_set_env=false, uses_rl_opt=false, uses_input=false)
+    for each m_root in parsed_roots:
+        set p_usage to scan_node_process_usage(m_root, p_usage)
+    if p_usage.has_process_result:
+        for each br in builtin_record_defs():
+            append br to records
+        set all_types to add_type_recursive(all_types, "ProcessResult")
 
     for each m_root in parsed_roots:
         for each ms in m_root.children:
@@ -3234,7 +3609,7 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     define out_lines: List<String> as empty List<String>
     append "/* Generated by Memelang C transpiler */" to out_lines
 
-    for each h in get_c_headers():
+    for each h in get_c_headers(p_usage.uses_run_cmd or p_usage.uses_run_inter):
         append h to out_lines
 
     for each l in get_c_runtime_helpers():
@@ -3391,6 +3766,10 @@ function transpile_file_to_result(path: String) -> TranspileResult:
                 append l to out_lines
             for each l in emit_c_json_record_writer(r, records):
                 append l to out_lines
+
+    # Wave S1 subprocess and process control helpers (after record & optional types)
+    for each l in get_c_process_helpers(p_usage.uses_run_cmd, p_usage.uses_run_inter, p_usage.uses_cur_dir, p_usage.uses_chg_dir, p_usage.uses_set_env, p_usage.uses_rl_opt, p_usage.uses_input):
+        append l to out_lines
 
     # Function prototypes
     for each f in functions:

@@ -59,7 +59,9 @@ function tokenize(source: String) -> List<Token>:
                         break
                     set col to col + 2
                     set i to i + 2
-                else if c == "\n":
+                else if c == "\n" or c == "\r":
+                    break
+                else if number of c < 32 and c != "\t":
                     break
                 else if c == "\"":
                     set col to col + 1

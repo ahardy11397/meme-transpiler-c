@@ -32,6 +32,39 @@ function filter_comments(tokens: List<Token>) -> List<Line>:
         append Line(tokens=cur_tokens, line=cur_line, col=cur_col) to result
     return result
 
+function find_top_level_kw(tokens: List<Token>, start_pos: Int, end_pos: Int, target_kw: String, track_slice_to: Bool) -> Int:
+    define slice_skip: Int as 0
+    define p_d: Int as 0
+    define b_d: Int as 0
+    define c_d: Int as 0
+    for i from start_pos to end_pos - 1:
+        if tokens[i].kind != "string":
+            define tv: String as tokens[i].value
+            if tv == "(":
+                set p_d to p_d + 1
+            else if tv == ")":
+                if p_d > 0:
+                    set p_d to p_d - 1
+            else if tv == "[":
+                set b_d to b_d + 1
+            else if tv == "]":
+                if b_d > 0:
+                    set b_d to b_d - 1
+            else if tv == "{":
+                set c_d to c_d + 1
+            else if tv == "}":
+                if c_d > 0:
+                    set c_d to c_d - 1
+            else if p_d == 0 and b_d == 0 and c_d == 0 and (i == 0 or tokens[i - 1].value != "."):
+                if track_slice_to and tv == "slice":
+                    set slice_skip to slice_skip + 1
+                else if tv == target_kw:
+                    if track_slice_to and slice_skip > 0:
+                        set slice_skip to slice_skip - 1
+                    else:
+                        return i
+    return -1
+
 function parse_fn_params(tokens: List<Token>, start_pos: Int, end_pos: Int) -> List<Node>:
     define result: List<Node> as empty List<Node>
     if start_pos >= end_pos:
@@ -224,37 +257,28 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                 append stmt_node to statements
                 set idx to idx + 1
 
-        # 5. set <target> to <expr>
+        # 5. set environment variable|var <name> to <value> / set <target> to <expr>
         else if tok.value == "set":
-            define to_pos: Int as -1
-            define p_d: Int as 0
-            define b_d: Int as 0
-            define c_d: Int as 0
-            for i from 1 to num_toks - 1:
-                if l_tokens[i].kind != "string":
-                    define tv: String as l_tokens[i].value
-                    if tv == "(":
-                        set p_d to p_d + 1
-                    else if tv == ")":
-                        set p_d to p_d - 1
-                    else if tv == "[":
-                        set b_d to b_d + 1
-                    else if tv == "]":
-                        set b_d to b_d - 1
-                    else if tv == "{":
-                        set c_d to c_d + 1
-                    else if tv == "}":
-                        set c_d to c_d - 1
-                    else if tv == "to" and p_d == 0 and b_d == 0 and c_d == 0:
-                        set to_pos to i
-                        break
-            if to_pos != -1:
-                set is_handled to true
-                define target_str: String as tokens_to_string(l_tokens, 1, to_pos)
-                define expr_res: ParseExprResult as parse_expr(l_tokens, to_pos + 1, num_toks)
-                define stmt_node: Node as make_node("assign", target_str, stmt_line, optional expr_res.node, empty_nodes)
-                append stmt_node to statements
-                set idx to idx + 1
+            if num_toks >= 3 and l_tokens[1].kind != "string" and l_tokens[1].value == "environment" and l_tokens[2].kind != "string" and (l_tokens[2].value == "variable" or l_tokens[2].value == "var"):
+                define to_pos: Int as find_top_level_kw(l_tokens, 3, num_toks, "to", true)
+                if to_pos > 3 and to_pos + 1 < num_toks:
+                    set is_handled to true
+                    define vn_res: ParseExprResult as parse_expr(l_tokens, 3, to_pos)
+                    define val_res: ParseExprResult as parse_expr(l_tokens, to_pos + 1, num_toks)
+                    define ch_list: List<Node> as empty List<Node>
+                    append val_res.node to ch_list
+                    define stmt_node: Node as make_node("set_env_var", "", stmt_line, optional vn_res.node, ch_list)
+                    append stmt_node to statements
+                    set idx to idx + 1
+            else:
+                define to_pos: Int as find_top_level_kw(l_tokens, 1, num_toks, "to", true)
+                if to_pos != -1:
+                    set is_handled to true
+                    define target_str: String as tokens_to_string(l_tokens, 1, to_pos)
+                    define expr_res: ParseExprResult as parse_expr(l_tokens, to_pos + 1, num_toks)
+                    define stmt_node: Node as make_node("assign", target_str, stmt_line, optional expr_res.node, empty_nodes)
+                    append stmt_node to statements
+                    set idx to idx + 1
 
         # 6. print <expr> / print error <expr>
         else if tok.value == "print":
@@ -426,55 +450,26 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
 
         # 15. add <expr> to <target> / append <expr> to <target>
         else if tok.value == "add" or tok.value == "append":
-            define to_pos: Int as -1
-            define p_d: Int as 0
-            define b_d: Int as 0
-            define c_d: Int as 0
-            for i from 1 to num_toks - 1:
-                if l_tokens[i].kind != "string":
-                    define tv: String as l_tokens[i].value
-                    if tv == "(":
-                        set p_d to p_d + 1
-                    else if tv == ")":
-                        set p_d to p_d - 1
-                    else if tv == "[":
-                        set b_d to b_d + 1
-                    else if tv == "]":
-                        set b_d to b_d - 1
-                    else if tv == "{":
-                        set c_d to c_d + 1
-                    else if tv == "}":
-                        set c_d to c_d - 1
-                    else if tv == "to" and p_d == 0 and b_d == 0 and c_d == 0:
-                        set to_pos to i
-                        break
+            define to_pos: Int as find_top_level_kw(l_tokens, 1, num_toks, "to", true)
             if to_pos != -1:
                 set is_handled to true
-                define expr_res: ParseExprResult as parse_expr(l_tokens, 1, to_pos)
-                define target_str: String as tokens_to_string(l_tokens, to_pos + 1, num_toks)
-                define stmt_node: Node as make_node("add", target_str, stmt_line, optional expr_res.node, empty_nodes)
-                append stmt_node to statements
+                if to_pos + 2 < num_toks and l_tokens[to_pos + 1].kind != "string" and l_tokens[to_pos + 1].value == "file":
+                    define expr_res: ParseExprResult as parse_expr(l_tokens, 1, to_pos)
+                    define fp_res: ParseExprResult as parse_expr(l_tokens, to_pos + 2, num_toks)
+                    define ch_list: List<Node> as empty List<Node>
+                    append fp_res.node to ch_list
+                    define stmt_node: Node as make_node("append-file", "", stmt_line, optional expr_res.node, ch_list)
+                    append stmt_node to statements
+                else:
+                    define expr_res: ParseExprResult as parse_expr(l_tokens, 1, to_pos)
+                    define target_str: String as tokens_to_string(l_tokens, to_pos + 1, num_toks)
+                    define stmt_node: Node as make_node("add", target_str, stmt_line, optional expr_res.node, empty_nodes)
+                    append stmt_node to statements
                 set idx to idx + 1
 
         # 15b. subtract <expr> from <target>
         else if tok.value == "subtract":
-            define from_pos: Int as -1
-            define p_d: Int as 0
-            define b_d: Int as 0
-            for i from 1 to num_toks - 1:
-                define tv: String as l_tokens[i].value
-                if l_tokens[i].kind != "string":
-                    if tv == "(":
-                        set p_d to p_d + 1
-                    else if tv == ")":
-                        set p_d to p_d - 1
-                    else if tv == "[":
-                        set b_d to b_d + 1
-                    else if tv == "]":
-                        set b_d to b_d - 1
-                    else if tv == "from" and p_d == 0 and b_d == 0:
-                        set from_pos to i
-                        break
+            define from_pos: Int as find_top_level_kw(l_tokens, 1, num_toks, "from", false)
             if from_pos > 1 and from_pos + 1 < num_toks:
                 set is_handled to true
                 define expr_res: ParseExprResult as parse_expr(l_tokens, 1, from_pos)
@@ -494,28 +489,7 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
 
         # 16. remove <expr> from <target>
         else if tok.value == "remove":
-            define from_pos: Int as -1
-            define p_d: Int as 0
-            define b_d: Int as 0
-            define c_d: Int as 0
-            for i from 1 to num_toks - 1:
-                if l_tokens[i].kind != "string":
-                    define tv: String as l_tokens[i].value
-                    if tv == "(":
-                        set p_d to p_d + 1
-                    else if tv == ")":
-                        set p_d to p_d - 1
-                    else if tv == "[":
-                        set b_d to b_d + 1
-                    else if tv == "]":
-                        set b_d to b_d - 1
-                    else if tv == "{":
-                        set c_d to c_d + 1
-                    else if tv == "}":
-                        set c_d to c_d - 1
-                    else if tv == "from" and p_d == 0 and b_d == 0 and c_d == 0:
-                        set from_pos to i
-                        break
+            define from_pos: Int as find_top_level_kw(l_tokens, 1, num_toks, "from", false)
             if from_pos != -1:
                 set is_handled to true
                 define target_str: String as tokens_to_string(l_tokens, from_pos + 1, num_toks)
@@ -614,6 +588,43 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                 define stmt_node: Node as make_node("delete-file", "", stmt_line, optional p_res.node, ch_list)
                 append stmt_node to statements
                 set idx to idx + 1
+
+        # 20b. copy/move/rename file <src> to <dst>
+        else if (tok.value == "copy" or tok.value == "move" or tok.value == "rename") and num_toks >= 5 and l_tokens[1].kind != "string" and l_tokens[1].value == "file":
+            define to_pos: Int as find_top_level_kw(l_tokens, 2, num_toks, "to", true)
+            if to_pos > 2 and to_pos + 1 < num_toks:
+                set is_handled to true
+                define src_res: ParseExprResult as parse_expr(l_tokens, 2, to_pos)
+                define dst_res: ParseExprResult as parse_expr(l_tokens, to_pos + 1, num_toks)
+                define ch_list: List<Node> as empty List<Node>
+                append dst_res.node to ch_list
+                define stmt_node: Node as make_node(tok.value + "-file", "", stmt_line, optional src_res.node, ch_list)
+                append stmt_node to statements
+                set idx to idx + 1
+
+        # 20c. create directory <path>
+        else if tok.value == "create" and num_toks > 2 and l_tokens[1].kind != "string" and l_tokens[1].value == "directory":
+            set is_handled to true
+            define p_res: ParseExprResult as parse_expr(l_tokens, 2, num_toks)
+            define stmt_node: Node as make_node("create-dir", "", stmt_line, optional p_res.node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
+
+        # 20c2. change directory <path>
+        else if tok.value == "change" and num_toks > 2 and l_tokens[1].kind != "string" and l_tokens[1].value == "directory":
+            set is_handled to true
+            define p_res: ParseExprResult as parse_expr(l_tokens, 2, num_toks)
+            define stmt_node: Node as make_node("change_dir", "", stmt_line, optional p_res.node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
+
+        # 20d. fail with <msg>
+        else if tok.value == "fail" and num_toks > 2 and l_tokens[1].kind != "string" and l_tokens[1].value == "with":
+            set is_handled to true
+            define m_res: ParseExprResult as parse_expr(l_tokens, 2, num_toks)
+            define stmt_node: Node as make_node("fail", "", stmt_line, optional m_res.node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
 
         # 21. sort <target> [ascending|descending]
         else if tok.value == "sort" and (num_toks == 2 or (num_toks == 3 and (l_tokens[2].value == "ascending" or l_tokens[2].value == "descending"))) and l_tokens[1].kind != "string":
