@@ -4,8 +4,16 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
+UMBRELLA_DIR="${UMBRELLA_DIR:-$(cd "$REPO_DIR/../.." && pwd)}"
 TRANSPILER_BIN="${TRANSPILER_BIN:-$REPO_DIR/transpiler_c_bin}"
-MEME_BIN="${MEME_BIN:-/mnt/ssd/projects/meme/.venv/bin/meme}"
+MEME_BIN="${MEME_BIN:-$UMBRELLA_DIR/.venv/bin/meme}"
+if [ -z "${PYTHON_BIN:-}" ]; then
+    if [ -x "$UMBRELLA_DIR/.venv/bin/python" ]; then
+        PYTHON_BIN="$UMBRELLA_DIR/.venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
+fi
 
 if [ ! -f "$TRANSPILER_BIN" ]; then
     echo "$TRANSPILER_BIN not found; building..."
@@ -743,6 +751,252 @@ if MEMELANG_CFLAGS="-std=c11 -O2 -Wl,--as-needed" "$REPO_DIR/dist/memelang" buil
     fi
 else
     echo "FAILED (driver build failed)"
+    failed=$((failed + 1))
+fi
+
+# 16. Wave S2: Terminal Control, Key Input, Non-Newline Output & Millisecond Sleep
+if [ -f "$UMBRELLA_DIR/examples/advanced/543_terminal_and_timing.meme" ]; then
+    run_oracle_case_stdin "543_terminal_and_timing" "$UMBRELLA_DIR/examples/advanced/543_terminal_and_timing.meme" ""
+fi
+run_oracle_case_stdin "wave_s2_terminal" "$REPO_DIR/tests/fixtures/wave_s2_terminal.meme" "a\nb"
+run_oracle_case_stdin "wave_s2_record_only" "$REPO_DIR/tests/fixtures/wave_s2_record_only.meme" ""
+
+run_negative_check_case "wave_s2_redefine_terminal_size_err" "$REPO_DIR/tests/fixtures/wave_s2_redefine_terminal_size_err.meme"
+run_negative_check_case "wave_s2_bad_timeout_err" "$REPO_DIR/tests/fixtures/wave_s2_bad_timeout_err.meme"
+run_negative_check_case "wave_s2_bad_sleep_err" "$REPO_DIR/tests/fixtures/wave_s2_bad_sleep_err.meme"
+run_negative_check_case "wave_s2_bare_print_raw_err" "$REPO_DIR/tests/fixtures/wave_s2_bare_print_raw_err.meme"
+
+echo -n "Running Wave S2 negative diagnostic checks ... "
+s2_err1=$("$TRANSPILER_BIN" check "$REPO_DIR/tests/fixtures/wave_s2_redefine_terminal_size_err.meme" 2>&1 || true)
+s2_err2=$("$TRANSPILER_BIN" check "$REPO_DIR/tests/fixtures/wave_s2_bad_timeout_err.meme" 2>&1 || true)
+s2_err3=$("$TRANSPILER_BIN" check "$REPO_DIR/tests/fixtures/wave_s2_bad_sleep_err.meme" 2>&1 || true)
+s2_err4=$("$TRANSPILER_BIN" check "$REPO_DIR/tests/fixtures/wave_s2_bare_print_raw_err.meme" 2>&1 || true)
+if printf '%s' "$s2_err1" | grep -qF "cannot redefine built-in record TerminalSize" && \
+   printf '%s' "$s2_err2" | grep -qF '`read_key` timeout must be Int' && \
+   printf '%s' "$s2_err3" | grep -qF '`sleep_ms` duration must be Int' && \
+   printf '%s' "$s2_err4" | grep -qF '`print without newline` requires at least one expression'; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    printf 'redef=%s\ntmo=%s\nslp=%s\nbare=%s\n' "$s2_err1" "$s2_err2" "$s2_err3" "$s2_err4"
+    failed=$((failed + 1))
+fi
+
+for wf in wave_s2_terminal wave_s2_record_only wave_s2_key_matrix; do
+    echo -n "Running C11 -Wall -Wextra check ($wf) ... "
+    "$TRANSPILER_BIN" transpile "$REPO_DIR/tests/fixtures/$wf.meme" -o "$TMP_DIR/${wf}_wall.c"
+    wall_err=$(gcc -std=c11 -fsyntax-only -Wall -Wextra "$TMP_DIR/${wf}_wall.c" 2>&1 || true)
+    if ! gcc -std=c11 -fsyntax-only -Wall -Wextra "$TMP_DIR/${wf}_wall.c" 2>/dev/null || [ -n "$wall_err" ]; then
+        echo "FAILED"
+        echo "$wall_err"
+        failed=$((failed + 1))
+    else
+        echo "PASS"
+        passed=$((passed + 1))
+    fi
+done
+
+echo -n "Running Wave S2 gated headers check ... "
+if ! grep -q -E '<termios\.h>|<sys/ioctl\.h>|<poll\.h>' "$TMP_DIR/b4_plain.c" && \
+   grep -q 'struct TerminalSize {' "$TMP_DIR/wave_s2_record_only_wall.c" && \
+   ! grep -q -E '<termios\.h>|<sys/ioctl\.h>|<poll\.h>|struct ProcessResult \{' "$TMP_DIR/wave_s2_record_only_wall.c" && \
+   grep -q '<poll\.h>' "$TMP_DIR/wave_s2_key_matrix_wall.c" && \
+   ! grep -q -E '<termios\.h>|<sys/ioctl\.h>|<sys/wait\.h>|<signal\.h>' "$TMP_DIR/wave_s2_key_matrix_wall.c" && \
+   grep -q '<termios\.h>' "$TMP_DIR/wave_s2_terminal_wall.c" && \
+   grep -q '<sys/ioctl\.h>' "$TMP_DIR/wave_s2_terminal_wall.c" && \
+   grep -q '<poll\.h>' "$TMP_DIR/wave_s2_terminal_wall.c" && \
+   ! grep -q -E '<sys/wait\.h>|<signal\.h>' "$TMP_DIR/wave_s2_terminal_wall.c"; then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Wave S2 piped key-decoder matrix parity ... "
+"$MEME_BIN" compile "$REPO_DIR/tests/fixtures/wave_s2_key_matrix.meme" --provider heuristic --target c -o "$TMP_DIR/s2_km_ref.c"
+gcc -std=c11 -O2 "$TMP_DIR/s2_km_ref.c" -lm -o "$TMP_DIR/s2_km_ref"
+"$TRANSPILER_BIN" transpile "$REPO_DIR/tests/fixtures/wave_s2_key_matrix.meme" -o "$TMP_DIR/s2_km_nat.c"
+gcc -std=c11 -O2 "$TMP_DIR/s2_km_nat.c" -lm -o "$TMP_DIR/s2_km_nat"
+if "$PYTHON_BIN" - "$TMP_DIR/s2_km_ref" "$TMP_DIR/s2_km_nat" <<'PY'
+import subprocess, sys, time, os
+
+ref_bin, nat_bin = sys.argv[1], sys.argv[2]
+
+chunks = [
+    (b"a ~", ["a", " ", "~"]),
+    (b"\r\n\t\x7f\x08\x00\x01\x03\x1a", ["enter", "enter", "tab", "backspace", "backspace", "ctrl+space", "ctrl+a", "ctrl+c", "ctrl+z"]),
+    (b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[1~\x1b[7~\x1b[F\x1b[4~\x1b[8~", ["up", "down", "right", "left", "home", "home", "home", "end", "end", "end"]),
+    (b"\x1b[2~\x1b[3~\x1b[5~\x1b[6~\x1b[Z", ["insert", "delete", "page_up", "page_down", "shift+tab"]),
+    (b"\x1b[11~\x1b[12~\x1b[13~\x1b[14~\x1b[15~\x1b[17~\x1b[18~\x1b[19~\x1b[20~\x1b[21~\x1b[23~\x1b[24~", [f"f{i}" for i in range(1, 13)]),
+    (b"\x1bOA\x1bOB\x1bOC\x1bOD\x1bOH\x1bOF\x1bOP\x1bOQ\x1bOR\x1bOS", ["up", "down", "right", "left", "home", "end", "f1", "f2", "f3", "f4"]),
+    (b"\x1bx\x1b[999~\x1b[12345678901234A\x1b[123456789012345Z", ["alt+x", "unknown", "unknown", "unknown", "Z"]),
+    (b"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80", ["\u00e9", "\u20ac", "\U0001f600"]),
+    (b"\x1c\x80\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xff", ["unknown"] * 7),
+    (b"\x1b\x01", ["unknown"]),
+]
+
+def run_seq(binary, payload):
+    p = subprocess.run([binary], input=payload, capture_output=True, timeout=5)
+    assert p.returncode == 0, f"{binary} rc={p.returncode} err={p.stderr!r}"
+    return p.stdout.decode("utf-8").splitlines()
+
+for data, expected in chunks:
+    r_out = run_seq(ref_bin, data)
+    n_out = run_seq(nat_bin, data)
+    assert r_out == expected, f"ref mismatch for {data!r}: got {r_out!r}, exp {expected!r}"
+    assert n_out == expected, f"nat mismatch for {data!r}: got {n_out!r}, exp {expected!r}"
+
+def run_delayed(binary, seqs):
+    rfd, wfd = os.pipe()
+    p = subprocess.Popen([binary], stdin=rfd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(rfd)
+    try:
+        for s in seqs:
+            os.write(wfd, s)
+            time.sleep(0.055)
+    finally:
+        os.close(wfd)
+    out, err = p.communicate(timeout=5)
+    assert p.returncode == 0, f"{binary} delayed rc={p.returncode} err={err!r}"
+    return out.decode("utf-8").splitlines()
+
+delayed_seqs = [b"\x1b", b"\x1b[", b"\x1bO", b"\x1b[A"]
+delayed_exp = ["escape", "alt+[", "alt+O", "up"]
+r_del = run_delayed(ref_bin, delayed_seqs)
+n_del = run_delayed(nat_bin, delayed_seqs)
+assert r_del == delayed_exp, f"ref delayed mismatch: {r_del!r} != {delayed_exp!r}"
+assert n_del == delayed_exp, f"nat delayed mismatch: {n_del!r} != {delayed_exp!r}"
+PY
+then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Wave S2 flush + sleep timing test ... "
+cat > "$TMP_DIR/s2_flush_sleep.meme" <<'EOF'
+print without newline "START"
+sleep 0 milliseconds
+sleep -10 milliseconds
+sleep 45 milliseconds
+print without newline ":END"
+EOF
+"$TRANSPILER_BIN" transpile "$TMP_DIR/s2_flush_sleep.meme" -o "$TMP_DIR/s2_flush_sleep.c"
+gcc -std=c11 -O2 "$TMP_DIR/s2_flush_sleep.c" -lm -o "$TMP_DIR/s2_flush_sleep"
+if "$PYTHON_BIN" - "$TMP_DIR/s2_flush_sleep" <<'PY'
+import subprocess, sys, time
+t0 = time.monotonic()
+p = subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+first = p.stdout.read(5)
+t_first = time.monotonic() - t0
+rest = p.stdout.read()
+t_end = time.monotonic() - t0
+rc = p.wait(timeout=5)
+assert rc == 0, f"rc={rc}"
+assert first == b"START", f"first={first!r}"
+assert rest == b":END", f"rest={rest!r}"
+assert t_end >= 0.035, f"sleep too short: {t_end:.4f}s"
+assert t_end - t_first >= 0.025, f"flush did not precede sleep: t_first={t_first:.4f}s t_end={t_end:.4f}s"
+PY
+then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
+    failed=$((failed + 1))
+fi
+
+echo -n "Running Wave S2 real-PTY + abnormal exit restore test ... "
+cat > "$TMP_DIR/s2_pty.meme" <<'EOF'
+define mode: String as argument 1
+define tty: Bool as is terminal
+define sz: TerminalSize as terminal size or else TerminalSize(rows=0, cols=0)
+if tty:
+    print "tty=true,rows=" + text of sz.rows + ",cols=" + text of sz.cols
+else:
+    print "tty=false,rows=" + text of sz.rows + ",cols=" + text of sz.cols
+enter raw mode
+if mode == "abort":
+    exit with code 7
+define k1: String as read key within 200 milliseconds or else "none"
+define k2: String as read key within 200 milliseconds or else "none"
+define k3: String as read key within 200 milliseconds or else "none"
+define k4: String as read key within 200 milliseconds or else "none"
+print "keys=" + k1 + "," + k2 + "," + k3 + "," + k4
+exit raw mode
+EOF
+"$MEME_BIN" compile "$TMP_DIR/s2_pty.meme" --provider heuristic --target c -o "$TMP_DIR/s2_pty_ref.c"
+gcc -std=c11 -O2 "$TMP_DIR/s2_pty_ref.c" -lm -o "$TMP_DIR/s2_pty_ref"
+"$TRANSPILER_BIN" transpile "$TMP_DIR/s2_pty.meme" -o "$TMP_DIR/s2_pty_nat.c"
+gcc -std=c11 -O2 "$TMP_DIR/s2_pty_nat.c" -lm -o "$TMP_DIR/s2_pty_nat"
+if "$PYTHON_BIN" - "$TMP_DIR/s2_pty_ref" "$TMP_DIR/s2_pty_nat" <<'PY'
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+def run_pty(binary, mode, send_seqs):
+    mfd, sfd = pty.openpty()
+    fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 99, 0, 0))
+    orig = termios.tcgetattr(sfd)
+    p = subprocess.Popen([binary, mode], stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True)
+    os.close(sfd)
+    raw_seen = False
+    opost_kept = False
+    out = bytearray()
+    try:
+        # Wait briefly for process to enter raw mode
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and p.poll() is None:
+            cur = termios.tcgetattr(mfd)
+            if (cur[3] & termios.ICANON) == 0 and (cur[3] & termios.ECHO) == 0:
+                raw_seen = True
+                opost_kept = (cur[1] & termios.OPOST) != 0 and (cur[1] & termios.ONLCR) != 0
+                break
+            time.sleep(0.01)
+        for s in send_seqs:
+            if p.poll() is not None:
+                break
+            os.write(mfd, s)
+            time.sleep(0.055)
+        end_d = time.monotonic() + 3.0
+        while time.monotonic() < end_d:
+            r, _, _ = select.select([mfd], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(mfd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out.extend(chunk)
+            elif p.poll() is not None:
+                break
+        rc = p.wait(timeout=3)
+        after = termios.tcgetattr(mfd)
+    finally:
+        os.close(mfd)
+    return rc, out.decode("utf-8", errors="replace").replace("\r\n", "\n"), orig, after, raw_seen, opost_kept
+
+for label, binary in [("ref", sys.argv[1]), ("nat", sys.argv[2])]:
+    rc, out, orig, after, raw_seen, opost_kept = run_pty(binary, "normal", [b"\x1b[A", b"\x1b", b"\x1b[", b"\x1bO"])
+    assert rc == 0, f"{label} normal rc={rc} out={out!r}"
+    assert raw_seen and opost_kept, f"{label} normal raw_seen={raw_seen} opost_kept={opost_kept}"
+    assert after == orig, f"{label} normal termios not restored"
+    assert "tty=true,rows=33,cols=99" in out, f"{label} normal missing size: {out!r}"
+    assert "keys=up,escape,alt+[,alt+O" in out, f"{label} normal missing keys: {out!r}"
+
+    rc_a, out_a, orig_a, after_a, raw_a, opost_a = run_pty(binary, "abort", [])
+    assert rc_a == 7, f"{label} abort rc={rc_a} out={out_a!r}"
+    assert after_a == orig_a, f"{label} abort termios NOT restored!"
+    assert "tty=true,rows=33,cols=99" in out_a, f"{label} abort missing size: {out_a!r}"
+PY
+then
+    echo "PASS"
+    passed=$((passed + 1))
+else
+    echo "FAILED"
     failed=$((failed + 1))
 fi
 

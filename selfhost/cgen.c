@@ -1424,6 +1424,11 @@ struct ProcessUsage {
     bool uses_set_env;
     bool uses_rl_opt;
     bool uses_input;
+    bool has_terminal_size;
+    bool uses_raw_mode;
+    bool uses_terminal_size;
+    bool uses_read_key;
+    bool uses_sleep_ms;
 };
 static inline meme_list_Int _meme_list_Int_new(void);
 static inline meme_list_Int _meme_list_Int_create(int64_t count, int64_t const* items);
@@ -4561,7 +4566,7 @@ static inline const char* _meme_fmt_JsonDecodeResult(JsonDecodeResult r) {
     return sb.data;
 }
 static inline bool ProcessUsage_eq(ProcessUsage a, ProcessUsage b) {
-    return (a.has_process_result == b.has_process_result) && (a.uses_run_cmd == b.uses_run_cmd) && (a.uses_run_inter == b.uses_run_inter) && (a.uses_cur_dir == b.uses_cur_dir) && (a.uses_chg_dir == b.uses_chg_dir) && (a.uses_set_env == b.uses_set_env) && (a.uses_rl_opt == b.uses_rl_opt) && (a.uses_input == b.uses_input);
+    return (a.has_process_result == b.has_process_result) && (a.uses_run_cmd == b.uses_run_cmd) && (a.uses_run_inter == b.uses_run_inter) && (a.uses_cur_dir == b.uses_cur_dir) && (a.uses_chg_dir == b.uses_chg_dir) && (a.uses_set_env == b.uses_set_env) && (a.uses_rl_opt == b.uses_rl_opt) && (a.uses_input == b.uses_input) && (a.has_terminal_size == b.has_terminal_size) && (a.uses_raw_mode == b.uses_raw_mode) && (a.uses_terminal_size == b.uses_terminal_size) && (a.uses_read_key == b.uses_read_key) && (a.uses_sleep_ms == b.uses_sleep_ms);
 }
 static inline ProcessUsage ProcessUsage_copy(ProcessUsage r) {
     ProcessUsage res = r;
@@ -4593,6 +4598,21 @@ static inline const char* _meme_fmt_ProcessUsage(ProcessUsage r) {
     _meme_sb_append(&sb, ", ");
     _meme_sb_append(&sb, "uses_input=");
     _meme_sb_append(&sb, _meme_fmt_bool(r.uses_input));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "has_terminal_size=");
+    _meme_sb_append(&sb, _meme_fmt_bool(r.has_terminal_size));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "uses_raw_mode=");
+    _meme_sb_append(&sb, _meme_fmt_bool(r.uses_raw_mode));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "uses_terminal_size=");
+    _meme_sb_append(&sb, _meme_fmt_bool(r.uses_terminal_size));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "uses_read_key=");
+    _meme_sb_append(&sb, _meme_fmt_bool(r.uses_read_key));
+    _meme_sb_append(&sb, ", ");
+    _meme_sb_append(&sb, "uses_sleep_ms=");
+    _meme_sb_append(&sb, _meme_fmt_bool(r.uses_sleep_ms));
     _meme_sb_append_char(&sb, ')');
     return sb.data;
 }
@@ -5283,7 +5303,7 @@ static bool has_dup_error(meme_list_TypeError, const char*, const char*);
 static VerifyResult check_file_ast(Node, const char*);
 static VerifyResult verify_source(const char*, const char*);
 static VerifyResult verify_file(const char*);
-static meme_list_String get_c_headers(bool);
+static meme_list_String get_c_headers(bool, bool, bool);
 static meme_list_String get_c_runtime_helpers(void);
 static meme_list_String get_c_str_helpers(void);
 static meme_list_String get_c_file_helpers(void);
@@ -5297,6 +5317,7 @@ static meme_list_String get_c_file_container_helpers(void);
 static meme_list_String get_c_json_parser_helpers(void);
 static meme_list_String get_c_json_writer_helpers(void);
 static meme_list_String get_c_process_helpers(bool, bool, bool, bool, bool, bool, bool);
+static meme_list_String get_c_terminal_helpers(bool, bool, bool, bool);
 static ModuleCollector collect_modules_step(const char*, meme_opt_Node, ModuleCollector, int64_t);
 static bool is_c_keyword(const char*);
 static const char* c_ident(const char*);
@@ -6745,6 +6766,14 @@ static ParseExprResult parse_primary_or_prefix(meme_list_Token tokens, int64_t c
         prim_node = make_leaf("builtin", "current_dir", tok.line);
         next_pos = (cur_pos + 2LL);
         handled = true;
+    } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "is") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "terminal") == 0))) {
+        prim_node = make_leaf("builtin", "is_terminal", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
+    } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "terminal") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "size") == 0))) {
+        prim_node = make_leaf("builtin", "terminal_size", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
     } else if ((((strcmp(tok.value, "argument") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "count") == 0))) {
         prim_node = make_leaf("builtin", "argument_count", tok.line);
         next_pos = (cur_pos + 2LL);
@@ -6754,6 +6783,48 @@ static ParseExprResult parse_primary_or_prefix(meme_list_Token tokens, int64_t c
         (void)pi_res;
         prim_node = Node_copy(pi_res.node);
         next_pos = pi_res.next_pos;
+        handled = true;
+    } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "read") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "key") == 0))) {
+        if (((((cur_pos + 2LL) < end_pos) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "within") == 0))) {
+            int64_t rk_depth = 0LL;
+            (void)rk_depth;
+            int64_t ms_end = (-1LL);
+            (void)ms_end;
+            {
+                int64_t _start = (cur_pos + 3LL);
+                int64_t _end = (end_pos - 1LL);
+                for (int64_t scan_k = _start; scan_k <= _end; ++scan_k) {
+                    (void)scan_k;
+                    Token sk_tok = _meme_list_Token_get(tokens, scan_k);
+                    (void)sk_tok;
+                    if ((strcmp(sk_tok.kind, "string") != 0)) {
+                        if ((((strcmp(sk_tok.value, "(") == 0) || (strcmp(sk_tok.value, "[") == 0)) || (strcmp(sk_tok.value, "{") == 0))) {
+                            rk_depth = (rk_depth + 1LL);
+                        } else if ((((strcmp(sk_tok.value, ")") == 0) || (strcmp(sk_tok.value, "]") == 0)) || (strcmp(sk_tok.value, "}") == 0))) {
+                            if ((rk_depth == 0LL)) {
+                                break;
+                            }
+                            rk_depth = (rk_depth - 1LL);
+                        } else if (((rk_depth == 0LL) && (strcmp(sk_tok.value, "milliseconds") == 0))) {
+                            ms_end = scan_k;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (((ms_end == (-1LL)) || (ms_end == (cur_pos + 3LL)))) {
+                prim_node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), cur_pos, end_pos), tok.line);
+                next_pos = end_pos;
+            } else {
+                ParseExprResult t_res = parse_expr(_meme_list_Token_copy(tokens), (cur_pos + 3LL), ms_end);
+                (void)t_res;
+                prim_node = make_wrapper("builtin", "read_key", tok.line, Node_copy(t_res.node));
+                next_pos = (ms_end + 1LL);
+            }
+        } else {
+            prim_node = make_leaf("builtin", "read_key", tok.line);
+            next_pos = (cur_pos + 2LL);
+        }
         handled = true;
     } else if (((((((((strcmp(tok.value, "read") == 0) && ((cur_pos + 3LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "line") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 2LL)).value, "or") == 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 3LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 3LL)).value, "else") == 0))) {
         ParseExprResult rl_res = parse_read_line_opt_expr(_meme_list_Token_copy(tokens), cur_pos, end_pos, _meme_list_Int_copy(paren_map), base_pos);
@@ -8142,7 +8213,13 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
             }
         } else if ((strcmp(tok.value, "print") == 0)) {
             is_handled = true;
-            if (((num_toks > 1LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "error") == 0))) {
+            if ((((((num_toks >= 3LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "without") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "newline") == 0))) {
+                meme_list_Node args = parse_expr_list(_meme_list_Token_copy(l_tokens), 3LL, num_toks);
+                (void)args;
+                Node stmt_node = make_block("print-raw", "", stmt_line, _meme_list_Node_copy(args));
+                (void)stmt_node;
+                _meme_list_Node_append(&statements, stmt_node);
+            } else if (((num_toks > 1LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "error") == 0))) {
                 meme_list_Node args = parse_expr_list(_meme_list_Token_copy(l_tokens), 2LL, num_toks);
                 (void)args;
                 Node stmt_node = make_block("print-err", "", stmt_line, _meme_list_Node_copy(args));
@@ -8332,7 +8409,13 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
             }
             idx = (idx + 1LL);
         } else if ((strcmp(tok.value, "exit") == 0)) {
-            if ((((num_toks > 3LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "with") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "code") == 0))) {
+            if ((((((num_toks == 3LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "raw") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "mode") == 0))) {
+                is_handled = true;
+                Node stmt_node = make_node("exit_raw_mode", "", stmt_line, (meme_opt_Node){0}, _meme_list_Node_copy(empty_nodes));
+                (void)stmt_node;
+                _meme_list_Node_append(&statements, stmt_node);
+                idx = (idx + 1LL);
+            } else if ((((num_toks > 3LL) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "with") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "code") == 0))) {
                 is_handled = true;
                 ParseExprResult expr_res = parse_expr(_meme_list_Token_copy(l_tokens), 3LL, num_toks);
                 (void)expr_res;
@@ -8341,6 +8424,20 @@ static ParseStmtListResult parse_statements(meme_list_Line lines, int64_t start_
                 _meme_list_Node_append(&statements, stmt_node);
                 idx = (idx + 1LL);
             }
+        } else if ((((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "enter") == 0)) && (num_toks == 3LL)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 1LL).value, "raw") == 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, 2LL).value, "mode") == 0))) {
+            is_handled = true;
+            Node stmt_node = make_node("enter_raw_mode", "", stmt_line, (meme_opt_Node){0}, _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
+        } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "sleep") == 0)) && (num_toks >= 3LL)) && (strcmp(_meme_list_Token_get(l_tokens, (num_toks - 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(l_tokens, (num_toks - 1LL)).value, "milliseconds") == 0))) {
+            is_handled = true;
+            ParseExprResult ms_res = parse_expr(_meme_list_Token_copy(l_tokens), 1LL, (num_toks - 1LL));
+            (void)ms_res;
+            Node stmt_node = make_node("sleep_ms", "", stmt_line, _meme_opt_Node_some(Node_copy(ms_res.node)), _meme_list_Node_copy(empty_nodes));
+            (void)stmt_node;
+            _meme_list_Node_append(&statements, stmt_node);
+            idx = (idx + 1LL);
         } else if ((strcmp(tok.value, "use") == 0)) {
             is_handled = true;
             const char* mod_str = tokens_to_string(_meme_list_Token_copy(l_tokens), 1LL, num_toks);
@@ -8769,7 +8866,7 @@ static meme_opt_Node parse_file(const char* path) {
 
 static bool is_builtin_record_name(const char* name) {
     (void)name;
-    if ((strcmp(name, "ProcessResult") == 0)) {
+    if (((strcmp(name, "ProcessResult") == 0) || (strcmp(name, "TerminalSize") == 0))) {
         return true;
     }
     return false;
@@ -8784,6 +8881,11 @@ static meme_list_RecordDef builtin_record_defs(void) {
     _meme_list_FieldDef_append(&pr_fields, (FieldDef){ .name = "stdout", .field_type = "String" });
     _meme_list_FieldDef_append(&pr_fields, (FieldDef){ .name = "stderr", .field_type = "String" });
     _meme_list_RecordDef_append(&out, (RecordDef){ .name = "ProcessResult", .fields = _meme_list_FieldDef_copy(pr_fields) });
+    meme_list_FieldDef ts_fields = _meme_list_FieldDef_new();
+    (void)ts_fields;
+    _meme_list_FieldDef_append(&ts_fields, (FieldDef){ .name = "rows", .field_type = "Int" });
+    _meme_list_FieldDef_append(&ts_fields, (FieldDef){ .name = "cols", .field_type = "Int" });
+    _meme_list_RecordDef_append(&out, (RecordDef){ .name = "TerminalSize", .fields = _meme_list_FieldDef_copy(ts_fields) });
     return out;
 }
 
@@ -10184,6 +10286,32 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
         if ((strcmp(expr.value, "current_dir") == 0)) {
             return ok_infer("String");
         }
+        if ((strcmp(expr.value, "is_terminal") == 0)) {
+            return ok_infer("Bool");
+        }
+        if ((strcmp(expr.value, "terminal_size") == 0)) {
+            return ok_infer("Optional<TerminalSize>");
+        }
+        if ((strcmp(expr.value, "read_key") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((_meme_opt_Node_copy(expr.child)).present)) {
+                InferResult t_res = infer_expr(_meme_opt_Node_unwrap(_meme_opt_Node_copy(expr.child)), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)t_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(t_res.errors));
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if (((strcmp(t_res.inferred_type, "Int") != 0) && (strcmp(t_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = "`read_key` timeout must be Int" });
+                }
+            }
+            return (InferResult){ .inferred_type = "Optional<String>", .errors = _meme_list_TypeError_copy(errs) };
+        }
         if ((strcmp(expr.value, "read_line_opt") == 0)) {
             return ok_infer("Optional<String>");
         }
@@ -11304,7 +11432,10 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("exit code must be Int, got ", c_res.inferred_type) });
             }
         }
-    } else if (((strcmp(skind, "print") == 0) || (strcmp(skind, "print-err") == 0))) {
+    } else if ((((strcmp(skind, "print") == 0) || (strcmp(skind, "print-err") == 0)) || (strcmp(skind, "print-raw") == 0))) {
+        if (((strcmp(skind, "print-raw") == 0) && (((int64_t)(_meme_list_Node_copy(stmt.children)).len) == 0LL))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "`print without newline` requires at least one expression" });
+        }
         {
             meme_list_Node _meme_col = _meme_list_Node_copy(_meme_list_Node_copy(stmt.children));
             for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
@@ -11319,6 +11450,9 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
                         (void)e;
                         _meme_list_TypeError_append(&errs, e);
                     }
+                }
+                if (((strcmp(skind, "print-raw") == 0) && (strcmp(p_res.inferred_type, "Void") == 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "`print without newline` argument cannot be Void" });
                 }
             }
         }
@@ -12008,6 +12142,26 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
             }
             if (((strcmp(cd_res.inferred_type, "String") != 0) && (strcmp(cd_res.inferred_type, "unknown") != 0))) {
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("change_dir requires String path, got ", cd_res.inferred_type) });
+            }
+        }
+    } else if (((strcmp(skind, "enter_raw_mode") == 0) || (strcmp(skind, "exit_raw_mode") == 0))) {
+        return (CheckStmtResult){ .new_symbols = _meme_list_VarSymbol_copy(out_symbols), .errors = _meme_list_TypeError_copy(errs) };
+    } else if ((strcmp(skind, "sleep_ms") == 0)) {
+        if ((!(_meme_opt_Node_copy(stmt.child)).present)) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "`sleep_ms` duration must be Int" });
+        } else {
+            InferResult d_res = infer_expr(_meme_opt_Node_unwrap(_meme_opt_Node_copy(stmt.child)), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)d_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(d_res.errors));
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                    (void)e;
+                    _meme_list_TypeError_append(&errs, e);
+                }
+            }
+            if (((strcmp(d_res.inferred_type, "Int") != 0) && (strcmp(d_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = "`sleep_ms` duration must be Int" });
             }
         }
     } else if ((strcmp(skind, "set_env_var") == 0)) {
@@ -12977,8 +13131,10 @@ static VerifyResult verify_file(const char* path) {
     return check_file_ast(Node_copy(root), path);
 }
 
-static meme_list_String get_c_headers(bool use_process) {
+static meme_list_String get_c_headers(bool use_process, bool use_poll, bool use_termios) {
     (void)use_process;
+    (void)use_poll;
+    (void)use_termios;
     meme_list_String lines = _meme_list_String_new();
     (void)lines;
     _meme_list_String_append(&lines, "// Generated by Memelang C Backend (C11 standard)");
@@ -13004,6 +13160,12 @@ static meme_list_String get_c_headers(bool use_process) {
         _meme_list_String_append(&lines, "#include <poll.h>");
         _meme_list_String_append(&lines, "#include <signal.h>");
         _meme_list_String_append(&lines, "#include <sys/wait.h>");
+    } else if (use_poll) {
+        _meme_list_String_append(&lines, "#include <poll.h>");
+    }
+    if (use_termios) {
+        _meme_list_String_append(&lines, "#include <termios.h>");
+        _meme_list_String_append(&lines, "#include <sys/ioctl.h>");
     }
     _meme_list_String_append(&lines, "");
     return lines;
@@ -15075,6 +15237,275 @@ static meme_list_String get_c_process_helpers(bool use_cmd, bool use_inter, bool
         _meme_list_String_append(&lines, "    meme_opt_String o = _meme_read_line_opt(prompt);");
         _meme_list_String_append(&lines, "    if (!o.present) return \"\";");
         _meme_list_String_append(&lines, "    return o.value;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    return lines;
+}
+
+static meme_list_String get_c_terminal_helpers(bool use_raw_mode, bool use_terminal_size, bool use_read_key, bool use_sleep_ms) {
+    (void)use_raw_mode;
+    (void)use_terminal_size;
+    (void)use_read_key;
+    (void)use_sleep_ms;
+    meme_list_String lines = _meme_list_String_new();
+    (void)lines;
+    if (use_raw_mode) {
+        _meme_list_String_append(&lines, "static struct termios _meme_orig_termios;");
+        _meme_list_String_append(&lines, "static bool _meme_raw_mode_active = false;");
+        _meme_list_String_append(&lines, "static bool _meme_raw_atexit_registered = false;");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static void _meme_exit_raw_mode(void) {");
+        _meme_list_String_append(&lines, "    if (!_meme_raw_mode_active) return;");
+        _meme_list_String_append(&lines, "    _meme_raw_mode_active = false;");
+        _meme_list_String_append(&lines, "    if (isatty(STDIN_FILENO)) {");
+        _meme_list_String_append(&lines, "        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &_meme_orig_termios);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline void _meme_enter_raw_mode(void) {");
+        _meme_list_String_append(&lines, "    if (_meme_raw_mode_active) return;");
+        _meme_list_String_append(&lines, "    if (!isatty(STDIN_FILENO)) return;");
+        _meme_list_String_append(&lines, "    struct termios orig;");
+        _meme_list_String_append(&lines, "    if (tcgetattr(STDIN_FILENO, &orig) != 0) return;");
+        _meme_list_String_append(&lines, "    struct termios raw = orig;");
+        _meme_list_String_append(&lines, "    raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);");
+        _meme_list_String_append(&lines, "    raw.c_cflag |= (tcflag_t)CS8;");
+        _meme_list_String_append(&lines, "    raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);");
+        _meme_list_String_append(&lines, "    raw.c_cc[VMIN] = 1;");
+        _meme_list_String_append(&lines, "    raw.c_cc[VTIME] = 0;");
+        _meme_list_String_append(&lines, "    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return;");
+        _meme_list_String_append(&lines, "    _meme_orig_termios = orig;");
+        _meme_list_String_append(&lines, "    _meme_raw_mode_active = true;");
+        _meme_list_String_append(&lines, "    if (!_meme_raw_atexit_registered) {");
+        _meme_list_String_append(&lines, "        atexit(_meme_exit_raw_mode);");
+        _meme_list_String_append(&lines, "        _meme_raw_atexit_registered = true;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_terminal_size) {
+        _meme_list_String_append(&lines, "static inline meme_opt_TerminalSize _meme_terminal_size(void) {");
+        _meme_list_String_append(&lines, "    struct winsize ws;");
+        _meme_list_String_append(&lines, "    int ok = 0;");
+        _meme_list_String_append(&lines, "    memset(&ws, 0, sizeof(ws));");
+        _meme_list_String_append(&lines, "    if (isatty(STDOUT_FILENO) && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {");
+        _meme_list_String_append(&lines, "        ok = 1;");
+        _meme_list_String_append(&lines, "    } else {");
+        _meme_list_String_append(&lines, "        memset(&ws, 0, sizeof(ws));");
+        _meme_list_String_append(&lines, "        if (isatty(STDIN_FILENO) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {");
+        _meme_list_String_append(&lines, "            ok = 1;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (!ok) return (meme_opt_TerminalSize){0};");
+        _meme_list_String_append(&lines, "    TerminalSize* ts = (TerminalSize*)malloc(sizeof(TerminalSize));");
+        _meme_list_String_append(&lines, "    if (!ts) { printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "    ts->rows = (int64_t)ws.ws_row;");
+        _meme_list_String_append(&lines, "    ts->cols = (int64_t)ws.ws_col;");
+        _meme_list_String_append(&lines, "    return (meme_opt_TerminalSize){ .present = true, .value = ts };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_read_key) {
+        _meme_list_String_append(&lines, "static inline int64_t _meme_now_ns(void) {");
+        _meme_list_String_append(&lines, "    struct timespec ts;");
+        _meme_list_String_append(&lines, "    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;");
+        _meme_list_String_append(&lines, "    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline int _meme_read_byte(bool has_timeout, int64_t timeout_ms, unsigned char* out) {");
+        _meme_list_String_append(&lines, "    int64_t deadline_ns = 0;");
+        _meme_list_String_append(&lines, "    if (has_timeout) {");
+        _meme_list_String_append(&lines, "        if (timeout_ms < 0) timeout_ms = 0;");
+        _meme_list_String_append(&lines, "        int64_t now_ns = _meme_now_ns();");
+        _meme_list_String_append(&lines, "        if (timeout_ms > INT64_MAX / 1000000LL || (now_ns > 0 && timeout_ms > (INT64_MAX - now_ns) / 1000000LL)) {");
+        _meme_list_String_append(&lines, "            deadline_ns = INT64_MAX;");
+        _meme_list_String_append(&lines, "        } else {");
+        _meme_list_String_append(&lines, "            deadline_ns = now_ns + timeout_ms * 1000000LL;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    for (;;) {");
+        _meme_list_String_append(&lines, "        int wait_ms = -1;");
+        _meme_list_String_append(&lines, "        if (has_timeout) {");
+        _meme_list_String_append(&lines, "            int64_t rem_ns = deadline_ns - _meme_now_ns();");
+        _meme_list_String_append(&lines, "            if (rem_ns <= 0) {");
+        _meme_list_String_append(&lines, "                wait_ms = 0;");
+        _meme_list_String_append(&lines, "            } else {");
+        _meme_list_String_append(&lines, "                int64_t rem_ms = rem_ns / 1000000LL + ((rem_ns % 1000000LL) != 0 ? 1LL : 0LL);");
+        _meme_list_String_append(&lines, "                wait_ms = rem_ms > (int64_t)INT_MAX ? INT_MAX : (int)rem_ms;");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        struct pollfd pfd;");
+        _meme_list_String_append(&lines, "        pfd.fd = STDIN_FILENO;");
+        _meme_list_String_append(&lines, "        pfd.events = POLLIN;");
+        _meme_list_String_append(&lines, "        pfd.revents = 0;");
+        _meme_list_String_append(&lines, "        int pr = poll(&pfd, 1, wait_ms);");
+        _meme_list_String_append(&lines, "        if (pr < 0) {");
+        _meme_list_String_append(&lines, "            if (errno == EINTR) {");
+        _meme_list_String_append(&lines, "                if (has_timeout && _meme_now_ns() >= deadline_ns) return 0;");
+        _meme_list_String_append(&lines, "                continue;");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            return -1;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (pr == 0) {");
+        _meme_list_String_append(&lines, "            if (has_timeout && _meme_now_ns() < deadline_ns) continue;");
+        _meme_list_String_append(&lines, "            return 0;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        unsigned char b = 0;");
+        _meme_list_String_append(&lines, "        ssize_t n = read(STDIN_FILENO, &b, 1);");
+        _meme_list_String_append(&lines, "        if (n == 1) {");
+        _meme_list_String_append(&lines, "            *out = b;");
+        _meme_list_String_append(&lines, "            return 1;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (n == 0) return -1;");
+        _meme_list_String_append(&lines, "        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {");
+        _meme_list_String_append(&lines, "            if (has_timeout && _meme_now_ns() >= deadline_ns) return 0;");
+        _meme_list_String_append(&lines, "            continue;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        return -1;");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline meme_opt_String _meme_opt_str_lit(const char* s) {");
+        _meme_list_String_append(&lines, "    return (meme_opt_String){ .present = true, .value = s };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline meme_opt_String _meme_opt_str_buf(const char* buf, size_t len) {");
+        _meme_list_String_append(&lines, "    char* res = (char*)malloc(len + 1);");
+        _meme_list_String_append(&lines, "    if (!res) { printf(\"Error: out of memory\\n\"); exit(1); }");
+        _meme_list_String_append(&lines, "    memcpy(res, buf, len);");
+        _meme_list_String_append(&lines, "    res[len] = '\\0';");
+        _meme_list_String_append(&lines, "    return (meme_opt_String){ .present = true, .value = res };");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline bool _meme_csi_eq(const unsigned char* seq, size_t len, const char* pat) {");
+        _meme_list_String_append(&lines, "    size_t plen = strlen(pat);");
+        _meme_list_String_append(&lines, "    return len == plen && memcmp(seq, pat, plen) == 0;");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+        _meme_list_String_append(&lines, "static inline meme_opt_String _meme_read_key(bool has_timeout, int64_t timeout_ms) {");
+        _meme_list_String_append(&lines, "    unsigned char b0 = 0;");
+        _meme_list_String_append(&lines, "    if (_meme_read_byte(has_timeout, timeout_ms, &b0) <= 0) {");
+        _meme_list_String_append(&lines, "        return (meme_opt_String){0};");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (b0 == 0x0D || b0 == 0x0A) return _meme_opt_str_lit(\"enter\");");
+        _meme_list_String_append(&lines, "    if (b0 == 0x09) return _meme_opt_str_lit(\"tab\");");
+        _meme_list_String_append(&lines, "    if (b0 == 0x7F || b0 == 0x08) return _meme_opt_str_lit(\"backspace\");");
+        _meme_list_String_append(&lines, "    if (b0 == 0x00) return _meme_opt_str_lit(\"ctrl+space\");");
+        _meme_list_String_append(&lines, "    if (b0 >= 0x01 && b0 <= 0x1A) {");
+        _meme_list_String_append(&lines, "        char buf[6];");
+        _meme_list_String_append(&lines, "        memcpy(buf, \"ctrl+\", 5);");
+        _meme_list_String_append(&lines, "        buf[5] = (char)(b0 + 0x60);");
+        _meme_list_String_append(&lines, "        return _meme_opt_str_buf(buf, 6);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (b0 == 0x1B) {");
+        _meme_list_String_append(&lines, "        unsigned char b1 = 0;");
+        _meme_list_String_append(&lines, "        if (_meme_read_byte(true, 25LL, &b1) <= 0) {");
+        _meme_list_String_append(&lines, "            return _meme_opt_str_lit(\"escape\");");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (b1 == 0x5B) {");
+        _meme_list_String_append(&lines, "            unsigned char seq[16];");
+        _meme_list_String_append(&lines, "            size_t slen = 0;");
+        _meme_list_String_append(&lines, "            seq[slen++] = 0x5B;");
+        _meme_list_String_append(&lines, "            while (slen < 16) {");
+        _meme_list_String_append(&lines, "                unsigned char nb = 0;");
+        _meme_list_String_append(&lines, "                if (_meme_read_byte(true, 25LL, &nb) <= 0) break;");
+        _meme_list_String_append(&lines, "                seq[slen++] = nb;");
+        _meme_list_String_append(&lines, "                if (nb >= 0x40 && nb <= 0x7E) break;");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            if (slen == 1) return _meme_opt_str_lit(\"alt+[\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[A\")) return _meme_opt_str_lit(\"up\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[B\")) return _meme_opt_str_lit(\"down\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[C\")) return _meme_opt_str_lit(\"right\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[D\")) return _meme_opt_str_lit(\"left\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[H\") || _meme_csi_eq(seq, slen, \"[1~\") || _meme_csi_eq(seq, slen, \"[7~\")) return _meme_opt_str_lit(\"home\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[F\") || _meme_csi_eq(seq, slen, \"[4~\") || _meme_csi_eq(seq, slen, \"[8~\")) return _meme_opt_str_lit(\"end\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[2~\")) return _meme_opt_str_lit(\"insert\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[3~\")) return _meme_opt_str_lit(\"delete\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[5~\")) return _meme_opt_str_lit(\"page_up\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[6~\")) return _meme_opt_str_lit(\"page_down\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[Z\")) return _meme_opt_str_lit(\"shift+tab\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[11~\")) return _meme_opt_str_lit(\"f1\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[12~\")) return _meme_opt_str_lit(\"f2\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[13~\")) return _meme_opt_str_lit(\"f3\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[14~\")) return _meme_opt_str_lit(\"f4\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[15~\")) return _meme_opt_str_lit(\"f5\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[17~\")) return _meme_opt_str_lit(\"f6\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[18~\")) return _meme_opt_str_lit(\"f7\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[19~\")) return _meme_opt_str_lit(\"f8\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[20~\")) return _meme_opt_str_lit(\"f9\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[21~\")) return _meme_opt_str_lit(\"f10\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[23~\")) return _meme_opt_str_lit(\"f11\");");
+        _meme_list_String_append(&lines, "            if (_meme_csi_eq(seq, slen, \"[24~\")) return _meme_opt_str_lit(\"f12\");");
+        _meme_list_String_append(&lines, "            return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (b1 == 0x4F) {");
+        _meme_list_String_append(&lines, "            unsigned char b2 = 0;");
+        _meme_list_String_append(&lines, "            if (_meme_read_byte(true, 25LL, &b2) <= 0) {");
+        _meme_list_String_append(&lines, "                return _meme_opt_str_lit(\"alt+O\");");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            if (b2 == 'A') return _meme_opt_str_lit(\"up\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'B') return _meme_opt_str_lit(\"down\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'C') return _meme_opt_str_lit(\"right\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'D') return _meme_opt_str_lit(\"left\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'H') return _meme_opt_str_lit(\"home\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'F') return _meme_opt_str_lit(\"end\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'P') return _meme_opt_str_lit(\"f1\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'Q') return _meme_opt_str_lit(\"f2\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'R') return _meme_opt_str_lit(\"f3\");");
+        _meme_list_String_append(&lines, "            if (b2 == 'S') return _meme_opt_str_lit(\"f4\");");
+        _meme_list_String_append(&lines, "            return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        if (b1 >= 0x20 && b1 <= 0x7E) {");
+        _meme_list_String_append(&lines, "            char buf[5];");
+        _meme_list_String_append(&lines, "            memcpy(buf, \"alt+\", 4);");
+        _meme_list_String_append(&lines, "            buf[4] = (char)b1;");
+        _meme_list_String_append(&lines, "            return _meme_opt_str_buf(buf, 5);");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (b0 >= 0x20 && b0 <= 0x7E) {");
+        _meme_list_String_append(&lines, "        char ch = (char)b0;");
+        _meme_list_String_append(&lines, "        return _meme_opt_str_buf(&ch, 1);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    if (b0 >= 0xC2 && b0 <= 0xF4) {");
+        _meme_list_String_append(&lines, "        size_t need = (b0 <= 0xDF) ? 2 : ((b0 <= 0xEF) ? 3 : 4);");
+        _meme_list_String_append(&lines, "        unsigned char ubuf[4];");
+        _meme_list_String_append(&lines, "        ubuf[0] = b0;");
+        _meme_list_String_append(&lines, "        for (size_t i = 1; i < need; ++i) {");
+        _meme_list_String_append(&lines, "            unsigned char nb = 0;");
+        _meme_list_String_append(&lines, "            if (_meme_read_byte(true, 25LL, &nb) <= 0 || (nb & 0xC0) != 0x80) {");
+        _meme_list_String_append(&lines, "                return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "            }");
+        _meme_list_String_append(&lines, "            ubuf[i] = nb;");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        uint32_t cp = 0;");
+        _meme_list_String_append(&lines, "        if (need == 2) {");
+        _meme_list_String_append(&lines, "            cp = ((uint32_t)(ubuf[0] & 0x1F) << 6) | (uint32_t)(ubuf[1] & 0x3F);");
+        _meme_list_String_append(&lines, "            if (cp < 0x80 || cp > 0x7FF) return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "        } else if (need == 3) {");
+        _meme_list_String_append(&lines, "            cp = ((uint32_t)(ubuf[0] & 0x0F) << 12) | ((uint32_t)(ubuf[1] & 0x3F) << 6) | (uint32_t)(ubuf[2] & 0x3F);");
+        _meme_list_String_append(&lines, "            if (cp < 0x800 || cp > 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "        } else {");
+        _meme_list_String_append(&lines, "            cp = ((uint32_t)(ubuf[0] & 0x07) << 18) | ((uint32_t)(ubuf[1] & 0x3F) << 12) | ((uint32_t)(ubuf[2] & 0x3F) << 6) | (uint32_t)(ubuf[3] & 0x3F);");
+        _meme_list_String_append(&lines, "            if (cp < 0x10000 || cp > 0x10FFFF) return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "        }");
+        _meme_list_String_append(&lines, "        return _meme_opt_str_buf((const char*)ubuf, need);");
+        _meme_list_String_append(&lines, "    }");
+        _meme_list_String_append(&lines, "    return _meme_opt_str_lit(\"unknown\");");
+        _meme_list_String_append(&lines, "}");
+        _meme_list_String_append(&lines, "");
+    }
+    if (use_sleep_ms) {
+        _meme_list_String_append(&lines, "static inline void _meme_sleep_ms(int64_t ms) {");
+        _meme_list_String_append(&lines, "    if (ms <= 0) return;");
+        _meme_list_String_append(&lines, "    struct timespec req;");
+        _meme_list_String_append(&lines, "    struct timespec rem;");
+        _meme_list_String_append(&lines, "    req.tv_sec = (time_t)(ms / 1000LL);");
+        _meme_list_String_append(&lines, "    req.tv_nsec = (long)((ms % 1000LL) * 1000000LL);");
+        _meme_list_String_append(&lines, "    while (nanosleep(&req, &rem) < 0 && errno == EINTR) {");
+        _meme_list_String_append(&lines, "        req = rem;");
+        _meme_list_String_append(&lines, "    }");
         _meme_list_String_append(&lines, "}");
         _meme_list_String_append(&lines, "");
     }
@@ -18112,6 +18543,23 @@ static ExprResult transpile_expr(Node expr, meme_list_VarSymbol symbols, meme_li
         if ((strcmp(bname, "current_dir") == 0)) {
             return (ExprResult){ .code = "_meme_current_dir()", .inferred_type = "String", .error = "", .error_line = 0LL };
         }
+        if ((strcmp(bname, "is_terminal") == 0)) {
+            return (ExprResult){ .code = "((bool)(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)))", .inferred_type = "Bool", .error = "", .error_line = 0LL };
+        }
+        if ((strcmp(bname, "terminal_size") == 0)) {
+            return (ExprResult){ .code = "_meme_terminal_size()", .inferred_type = "Optional<TerminalSize>", .error = "", .error_line = 0LL };
+        }
+        if ((strcmp(bname, "read_key") == 0)) {
+            if ((!(_meme_opt_Node_copy(expr.child)).present)) {
+                return (ExprResult){ .code = "_meme_read_key(false, 0LL)", .inferred_type = "Optional<String>", .error = "", .error_line = 0LL };
+            }
+            ExprResult t_res = transpile_expr(_meme_opt_Node_unwrap(_meme_opt_Node_copy(expr.child)), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)t_res;
+            if ((_meme_str_len(t_res.error) > 0LL)) {
+                return t_res;
+            }
+            return (ExprResult){ .code = _meme_str_concat(_meme_str_concat("_meme_read_key(true, ", t_res.code), ")"), .inferred_type = "Optional<String>", .error = "", .error_line = 0LL };
+        }
         if ((strcmp(bname, "read_line_opt") == 0)) {
             return (ExprResult){ .code = "_meme_read_line_opt(\"\")", .inferred_type = "Optional<String>", .error = "", .error_line = 0LL };
         }
@@ -18380,6 +18828,26 @@ static StmtResult transpile_stmt(Node stmt, meme_list_VarSymbol symbols, meme_li
             return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = val_res.error, .error_line = stmt.line };
         }
         _meme_list_String_append(&out_lines, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(pad, "_meme_set_env_var("), vn_res.code), ", "), val_res.code), ");"));
+        return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
+    }
+    if ((strcmp(skind, "enter_raw_mode") == 0)) {
+        _meme_list_String_append(&out_lines, _meme_str_concat(pad, "_meme_enter_raw_mode();"));
+        return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
+    }
+    if ((strcmp(skind, "exit_raw_mode") == 0)) {
+        _meme_list_String_append(&out_lines, _meme_str_concat(pad, "_meme_exit_raw_mode();"));
+        return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
+    }
+    if ((strcmp(skind, "sleep_ms") == 0)) {
+        if ((!(_meme_opt_Node_copy(stmt.child)).present)) {
+            return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "construct 'sleep_ms' has no duration", .error_line = stmt.line };
+        }
+        ExprResult d_res = transpile_expr(_meme_opt_Node_unwrap(_meme_opt_Node_copy(stmt.child)), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)d_res;
+        if ((_meme_str_len(d_res.error) > 0LL)) {
+            return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = d_res.error, .error_line = stmt.line };
+        }
+        _meme_list_String_append(&out_lines, _meme_str_concat(_meme_str_concat(_meme_str_concat(pad, "_meme_sleep_ms("), d_res.code), ");"));
         return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
     }
     if ((strcmp(skind, "fail") == 0)) {
@@ -18911,6 +19379,48 @@ static StmtResult transpile_stmt(Node stmt, meme_list_VarSymbol symbols, meme_li
             }
             fmt_pattern = _meme_str_concat(fmt_pattern, "\\n");
             _meme_list_String_append(&out_lines, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(pad, "fprintf(stderr, \""), fmt_pattern), "\", "), join_comma(_meme_list_String_copy(arg_codes))), ");"));
+        }
+        return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
+    }
+    if ((strcmp(skind, "print-raw") == 0)) {
+        meme_list_String arg_codes = _meme_list_String_new();
+        (void)arg_codes;
+        meme_list_String fmt_specs = _meme_list_String_new();
+        (void)fmt_specs;
+        {
+            meme_list_Node _meme_col = _meme_list_Node_copy(_meme_list_Node_copy(stmt.children));
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                Node a = Node_copy(_meme_col.data[_meme_idx]);
+                (void)a;
+                ExprResult a_res = transpile_expr(Node_copy(a), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)a_res;
+                if ((_meme_str_len(a_res.error) > 0LL)) {
+                    return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = a_res.error, .error_line = a_res.error_line };
+                }
+                const char* fn = fmt_function_name(a_res.inferred_type);
+                (void)fn;
+                _meme_list_String_append(&arg_codes, _meme_str_concat(_meme_str_concat(_meme_str_concat(fn, "("), a_res.code), ")"));
+                _meme_list_String_append(&fmt_specs, "%s");
+            }
+        }
+        if ((((int64_t)(arg_codes).len) == 0LL)) {
+            _meme_list_String_append(&out_lines, _meme_str_concat(pad, "fflush(stdout);"));
+        } else {
+            const char* fmt_pattern = "";
+            (void)fmt_pattern;
+            {
+                int64_t _start = 0LL;
+                int64_t _end = (((int64_t)(fmt_specs).len) - 1LL);
+                for (int64_t i = _start; i <= _end; ++i) {
+                    (void)i;
+                    if ((i > 0LL)) {
+                        fmt_pattern = _meme_str_concat(fmt_pattern, " ");
+                    }
+                    fmt_pattern = _meme_str_concat(fmt_pattern, "%s");
+                }
+            }
+            _meme_list_String_append(&out_lines, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(pad, "printf(\""), fmt_pattern), "\", "), join_comma(_meme_list_String_copy(arg_codes))), ");"));
+            _meme_list_String_append(&out_lines, _meme_str_concat(pad, "fflush(stdout);"));
         }
         return (StmtResult){ .lines = _meme_list_String_copy(out_lines), .new_symbols = _meme_list_VarSymbol_copy(out_syms), .new_records = _meme_list_RecordDef_copy(out_recs), .new_functions = _meme_list_FnDef_copy(out_fns), .used_modules = _meme_list_String_copy(out_mods), .error = "", .error_line = 0LL };
     }
@@ -19655,8 +20165,11 @@ static meme_list_String collect_types_from_expr_typed(Node expr, meme_list_VarSy
                 out = add_type_recursive(_meme_list_String_copy(out), tname);
                 out = add_type_recursive(_meme_list_String_copy(out), _meme_str_concat(_meme_str_concat("Optional<", tname), ">"));
             }
-        } else if (((strcmp(bname, "read_file") == 0) || (strcmp(bname, "read_line_opt") == 0))) {
+        } else if ((((strcmp(bname, "read_file") == 0) || (strcmp(bname, "read_line_opt") == 0)) || (strcmp(bname, "read_key") == 0))) {
             out = add_type_recursive(_meme_list_String_copy(out), "Optional<String>");
+        } else if ((strcmp(bname, "terminal_size") == 0)) {
+            out = add_type_recursive(_meme_list_String_copy(out), "TerminalSize");
+            out = add_type_recursive(_meme_list_String_copy(out), "Optional<TerminalSize>");
         } else if ((strcmp(bname, "run_command") == 0)) {
             out = add_type_recursive(_meme_list_String_copy(out), "ProcessResult");
             out = add_type_recursive(_meme_list_String_copy(out), "Optional<ProcessResult>");
@@ -20277,39 +20790,67 @@ static ProcessUsage scan_node_process_usage(Node node, ProcessUsage u) {
     (void)u_rl;
     bool u_inp = u.uses_input;
     (void)u_inp;
+    bool has_ts = u.has_terminal_size;
+    (void)has_ts;
+    bool u_raw = u.uses_raw_mode;
+    (void)u_raw;
+    bool u_ts = u.uses_terminal_size;
+    (void)u_ts;
+    bool u_rk = u.uses_read_key;
+    (void)u_rk;
+    bool u_slp = u.uses_sleep_ms;
+    (void)u_slp;
     const char* nkind = node.kind;
     (void)nkind;
     if ((strcmp(nkind, "type") == 0)) {
         if (((!has_pr) && type_mentions_name(node.value, "ProcessResult"))) {
             has_pr = true;
         }
+        if (((!has_ts) && type_mentions_name(node.value, "TerminalSize"))) {
+            has_ts = true;
+        }
     } else if ((strcmp(nkind, "signature") == 0)) {
-        if (((!has_pr) && _meme_starts_with(node.value, "-> "))) {
+        if (_meme_starts_with(node.value, "-> ")) {
             int64_t sig_len = _meme_str_len(node.value);
             (void)sig_len;
-            if (((sig_len > 3LL) && type_mentions_name(_meme_str_slice(node.value, 3LL, sig_len), "ProcessResult"))) {
-                has_pr = true;
+            if ((sig_len > 3LL)) {
+                const char* sig_ret = _meme_str_slice(node.value, 3LL, sig_len);
+                (void)sig_ret;
+                if (((!has_pr) && type_mentions_name(sig_ret, "ProcessResult"))) {
+                    has_pr = true;
+                }
+                if (((!has_ts) && type_mentions_name(sig_ret, "TerminalSize"))) {
+                    has_ts = true;
+                }
             }
         }
     } else if ((strcmp(nkind, "define") == 0)) {
-        if ((!has_pr)) {
+        if (((!has_pr) || (!has_ts))) {
             int64_t cpos = _meme_str_index_of(node.value, ": ");
             (void)cpos;
             if ((cpos != (-1LL))) {
                 const char* ann_t = _meme_str_slice(node.value, (cpos + 2LL), _meme_str_len(node.value));
                 (void)ann_t;
-                if (type_mentions_name(ann_t, "ProcessResult")) {
+                if (((!has_pr) && type_mentions_name(ann_t, "ProcessResult"))) {
                     has_pr = true;
+                }
+                if (((!has_ts) && type_mentions_name(ann_t, "TerminalSize"))) {
+                    has_ts = true;
                 }
             }
         }
     } else if ((strcmp(nkind, "record_init") == 0)) {
         if ((strcmp(node.value, "ProcessResult") == 0)) {
             has_pr = true;
+        } else if ((strcmp(node.value, "TerminalSize") == 0)) {
+            has_ts = true;
         }
     } else if ((strcmp(nkind, "empty_collection") == 0)) {
         if (((!has_pr) && type_mentions_name(node.value, "ProcessResult"))) {
             has_pr = true;
+        }
+        if (((!has_ts) && type_mentions_name(node.value, "TerminalSize"))) {
+            has_ts = true;
         }
     } else if ((strcmp(nkind, "builtin") == 0)) {
         if ((strcmp(node.value, "run_command") == 0)) {
@@ -20321,19 +20862,30 @@ static ProcessUsage scan_node_process_usage(Node node, ProcessUsage u) {
             u_cur = true;
         } else if ((strcmp(node.value, "try_change_dir") == 0)) {
             u_chg = true;
+        } else if ((strcmp(node.value, "terminal_size") == 0)) {
+            has_ts = true;
+            u_ts = true;
+        } else if ((strcmp(node.value, "read_key") == 0)) {
+            u_rk = true;
         } else if ((strcmp(node.value, "read_line_opt") == 0)) {
             u_rl = true;
         } else if (_meme_starts_with(node.value, "read ")) {
             u_inp = true;
         } else if (((strcmp(node.value, "read_json_record: ProcessResult") == 0) || (strcmp(node.value, "read_json_records: ProcessResult") == 0))) {
             has_pr = true;
+        } else if (((strcmp(node.value, "read_json_record: TerminalSize") == 0) || (strcmp(node.value, "read_json_records: TerminalSize") == 0))) {
+            has_ts = true;
         }
     } else if ((strcmp(nkind, "change_dir") == 0)) {
         u_chg = true;
     } else if ((strcmp(nkind, "set_env_var") == 0)) {
         u_env = true;
+    } else if (((strcmp(nkind, "enter_raw_mode") == 0) || (strcmp(nkind, "exit_raw_mode") == 0))) {
+        u_raw = true;
+    } else if ((strcmp(nkind, "sleep_ms") == 0)) {
+        u_slp = true;
     }
-    ProcessUsage cur = (ProcessUsage){ .has_process_result = has_pr, .uses_run_cmd = u_cmd, .uses_run_inter = u_inter, .uses_cur_dir = u_cur, .uses_chg_dir = u_chg, .uses_set_env = u_env, .uses_rl_opt = u_rl, .uses_input = u_inp };
+    ProcessUsage cur = (ProcessUsage){ .has_process_result = has_pr, .uses_run_cmd = u_cmd, .uses_run_inter = u_inter, .uses_cur_dir = u_cur, .uses_chg_dir = u_chg, .uses_set_env = u_env, .uses_rl_opt = u_rl, .uses_input = u_inp, .has_terminal_size = has_ts, .uses_raw_mode = u_raw, .uses_terminal_size = u_ts, .uses_read_key = u_rk, .uses_sleep_ms = u_slp };
     (void)cur;
     if (((_meme_opt_Node_copy(node.child)).present)) {
         cur = scan_node_process_usage(_meme_opt_Node_unwrap(_meme_opt_Node_copy(node.child)), ProcessUsage_copy(cur));
@@ -20436,7 +20988,7 @@ static TranspileResult transpile_file_to_result(const char* path) {
     }
     meme_list_Node parsed_roots = _meme_list_Node_copy(full_col.roots);
     (void)parsed_roots;
-    ProcessUsage p_usage = (ProcessUsage){ .has_process_result = false, .uses_run_cmd = false, .uses_run_inter = false, .uses_cur_dir = false, .uses_chg_dir = false, .uses_set_env = false, .uses_rl_opt = false, .uses_input = false };
+    ProcessUsage p_usage = (ProcessUsage){ .has_process_result = false, .uses_run_cmd = false, .uses_run_inter = false, .uses_cur_dir = false, .uses_chg_dir = false, .uses_set_env = false, .uses_rl_opt = false, .uses_input = false, .has_terminal_size = false, .uses_raw_mode = false, .uses_terminal_size = false, .uses_read_key = false, .uses_sleep_ms = false };
     (void)p_usage;
     {
         meme_list_Node _meme_col = _meme_list_Node_copy(parsed_roots);
@@ -20446,16 +20998,25 @@ static TranspileResult transpile_file_to_result(const char* path) {
             p_usage = scan_node_process_usage(Node_copy(m_root), ProcessUsage_copy(p_usage));
         }
     }
-    if (p_usage.has_process_result) {
+    if ((p_usage.has_process_result || p_usage.has_terminal_size)) {
         {
             meme_list_RecordDef _meme_col = _meme_list_RecordDef_copy(builtin_record_defs());
             for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
                 RecordDef br = RecordDef_copy(_meme_col.data[_meme_idx]);
                 (void)br;
-                _meme_list_RecordDef_append(&records, br);
+                if (((strcmp(br.name, "ProcessResult") == 0) && p_usage.has_process_result)) {
+                    _meme_list_RecordDef_append(&records, br);
+                } else if (((strcmp(br.name, "TerminalSize") == 0) && p_usage.has_terminal_size)) {
+                    _meme_list_RecordDef_append(&records, br);
+                }
             }
         }
-        all_types = add_type_recursive(_meme_list_String_copy(all_types), "ProcessResult");
+        if (p_usage.has_process_result) {
+            all_types = add_type_recursive(_meme_list_String_copy(all_types), "ProcessResult");
+        }
+        if (p_usage.has_terminal_size) {
+            all_types = add_type_recursive(_meme_list_String_copy(all_types), "TerminalSize");
+        }
     }
     {
         meme_list_Node _meme_col = _meme_list_Node_copy(parsed_roots);
@@ -20572,7 +21133,7 @@ static TranspileResult transpile_file_to_result(const char* path) {
     (void)out_lines;
     _meme_list_String_append(&out_lines, "/* Generated by Memelang C transpiler */");
     {
-        meme_list_String _meme_col = _meme_list_String_copy(get_c_headers((p_usage.uses_run_cmd || p_usage.uses_run_inter)));
+        meme_list_String _meme_col = _meme_list_String_copy(get_c_headers((p_usage.uses_run_cmd || p_usage.uses_run_inter), p_usage.uses_read_key, (p_usage.uses_raw_mode || p_usage.uses_terminal_size)));
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
             const char* h = _meme_col.data[_meme_idx];
             (void)h;
@@ -21041,6 +21602,14 @@ static TranspileResult transpile_file_to_result(const char* path) {
     }
     {
         meme_list_String _meme_col = _meme_list_String_copy(get_c_process_helpers(p_usage.uses_run_cmd, p_usage.uses_run_inter, p_usage.uses_cur_dir, p_usage.uses_chg_dir, p_usage.uses_set_env, p_usage.uses_rl_opt, p_usage.uses_input));
+        for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+            const char* l = _meme_col.data[_meme_idx];
+            (void)l;
+            _meme_list_String_append(&out_lines, l);
+        }
+    }
+    {
+        meme_list_String _meme_col = _meme_list_String_copy(get_c_terminal_helpers(p_usage.uses_raw_mode, p_usage.uses_terminal_size, p_usage.uses_read_key, p_usage.uses_sleep_ms));
         for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
             const char* l = _meme_col.data[_meme_idx];
             (void)l;

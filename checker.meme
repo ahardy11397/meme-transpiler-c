@@ -56,7 +56,7 @@ record ScopedVerifyResult:
     cache: List<ModuleExports>
 
 function is_builtin_record_name(name: String) -> Bool:
-    if name == "ProcessResult":
+    if name == "ProcessResult" or name == "TerminalSize":
         return true
     return false
 
@@ -67,6 +67,10 @@ function builtin_record_defs() -> List<RecordDef>:
     append FieldDef(name="stdout", field_type="String") to pr_fields
     append FieldDef(name="stderr", field_type="String") to pr_fields
     append RecordDef(name="ProcessResult", fields=pr_fields) to out
+    define ts_fields: List<FieldDef> as empty List<FieldDef>
+    append FieldDef(name="rows", field_type="Int") to ts_fields
+    append FieldDef(name="cols", field_type="Int") to ts_fields
+    append RecordDef(name="TerminalSize", fields=ts_fields) to out
     return out
 
 function is_base_type(t: String) -> Bool:
@@ -754,6 +758,19 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             return ok_infer("Int")
         if expr.value == "current_dir":
             return ok_infer("String")
+        if expr.value == "is_terminal":
+            return ok_infer("Bool")
+        if expr.value == "terminal_size":
+            return ok_infer("Optional<TerminalSize>")
+        if expr.value == "read_key":
+            define errs: List<TypeError> as empty List<TypeError>
+            if expr.child is not nothing:
+                define t_res: InferResult as infer_expr(value of expr.child, symbols, records, functions)
+                for each e in t_res.errors:
+                    append e to errs
+                if t_res.inferred_type != "Int" and t_res.inferred_type != "unknown":
+                    append TypeError(line=expr.line, message="`read_key` timeout must be Int") to errs
+            return InferResult(inferred_type="Optional<String>", errors=errs)
         if expr.value == "read_line_opt":
             return ok_infer("Optional<String>")
         if expr.value == "run_command":
@@ -1365,11 +1382,15 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
             if c_res.inferred_type != "Int" and c_res.inferred_type != "unknown":
                 append TypeError(line=stmt.line, message="exit code must be Int, got " + c_res.inferred_type) to errs
 
-    else if skind == "print" or skind == "print-err":
+    else if skind == "print" or skind == "print-err" or skind == "print-raw":
+        if skind == "print-raw" and length of stmt.children == 0:
+            append TypeError(line=stmt.line, message="`print without newline` requires at least one expression") to errs
         for each arg in stmt.children:
             define p_res: InferResult as infer_expr(arg, symbols, records, functions)
             for each e in p_res.errors:
                 append e to errs
+            if skind == "print-raw" and p_res.inferred_type == "Void":
+                append TypeError(line=stmt.line, message="`print without newline` argument cannot be Void") to errs
 
     else if skind == "call":
         define call_res: InferResult as infer_expr(stmt, symbols, records, functions)
@@ -1712,6 +1733,19 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 append e to errs
             if cd_res.inferred_type != "String" and cd_res.inferred_type != "unknown":
                 append TypeError(line=stmt.line, message="change_dir requires String path, got " + cd_res.inferred_type) to errs
+
+    else if skind == "enter_raw_mode" or skind == "exit_raw_mode":
+        return CheckStmtResult(new_symbols=out_symbols, errors=errs)
+
+    else if skind == "sleep_ms":
+        if stmt.child is nothing:
+            append TypeError(line=stmt.line, message="`sleep_ms` duration must be Int") to errs
+        else:
+            define d_res: InferResult as infer_expr(value of stmt.child, symbols, records, functions)
+            for each e in d_res.errors:
+                append e to errs
+            if d_res.inferred_type != "Int" and d_res.inferred_type != "unknown":
+                append TypeError(line=stmt.line, message="`sleep_ms` duration must be Int") to errs
 
     else if skind == "set_env_var":
         if stmt.child is nothing or length of stmt.children == 0:

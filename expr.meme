@@ -520,6 +520,14 @@ function parse_primary_or_prefix(tokens: List<Token>, cur_pos: Int, end_pos: Int
         set prim_node to make_leaf("builtin", "current_dir", tok.line)
         set next_pos to cur_pos + 2
         set handled to true
+    else if tok.kind != "string" and tok.value == "is" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "terminal":
+        set prim_node to make_leaf("builtin", "is_terminal", tok.line)
+        set next_pos to cur_pos + 2
+        set handled to true
+    else if tok.kind != "string" and tok.value == "terminal" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "size":
+        set prim_node to make_leaf("builtin", "terminal_size", tok.line)
+        set next_pos to cur_pos + 2
+        set handled to true
     else if tok.value == "argument" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "count":
         set prim_node to make_leaf("builtin", "argument_count", tok.line)
         set next_pos to cur_pos + 2
@@ -528,6 +536,33 @@ function parse_primary_or_prefix(tokens: List<Token>, cur_pos: Int, end_pos: Int
         define pi_res: ParseExprResult as parse_parse_int_expr(tokens, cur_pos, end_pos, paren_map, base_pos)
         set prim_node to pi_res.node
         set next_pos to pi_res.next_pos
+        set handled to true
+    else if tok.kind != "string" and tok.value == "read" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "key":
+        if cur_pos + 2 < end_pos and tokens[cur_pos + 2].kind != "string" and tokens[cur_pos + 2].value == "within":
+            define rk_depth: Int as 0
+            define ms_end: Int as -1
+            for scan_k from cur_pos + 3 to end_pos - 1:
+                define sk_tok: Token as tokens[scan_k]
+                if sk_tok.kind != "string":
+                    if sk_tok.value == "(" or sk_tok.value == "[" or sk_tok.value == "{":
+                        set rk_depth to rk_depth + 1
+                    else if sk_tok.value == ")" or sk_tok.value == "]" or sk_tok.value == "}":
+                        if rk_depth == 0:
+                            break
+                        set rk_depth to rk_depth - 1
+                    else if rk_depth == 0 and sk_tok.value == "milliseconds":
+                        set ms_end to scan_k
+                        break
+            if ms_end == -1 or ms_end == cur_pos + 3:
+                set prim_node to make_opaque(tokens_to_string(tokens, cur_pos, end_pos), tok.line)
+                set next_pos to end_pos
+            else:
+                define t_res: ParseExprResult as parse_expr(tokens, cur_pos + 3, ms_end)
+                set prim_node to make_wrapper("builtin", "read_key", tok.line, t_res.node)
+                set next_pos to ms_end + 1
+        else:
+            set prim_node to make_leaf("builtin", "read_key", tok.line)
+            set next_pos to cur_pos + 2
         set handled to true
     else if tok.value == "read" and cur_pos + 3 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "line" and tokens[cur_pos + 2].kind != "string" and tokens[cur_pos + 2].value == "or" and tokens[cur_pos + 3].kind != "string" and tokens[cur_pos + 3].value == "else":
         define rl_res: ParseExprResult as parse_read_line_opt_expr(tokens, cur_pos, end_pos, paren_map, base_pos)

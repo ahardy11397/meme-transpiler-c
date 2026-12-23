@@ -53,6 +53,11 @@ record ProcessUsage:
     uses_set_env: Bool
     uses_rl_opt: Bool
     uses_input: Bool
+    has_terminal_size: Bool
+    uses_raw_mode: Bool
+    uses_terminal_size: Bool
+    uses_read_key: Bool
+    uses_sleep_ms: Bool
 
 function collect_modules_step(mod_path: String, pre_root: Optional<Node>, col: ModuleCollector, depth: Int) -> ModuleCollector:
     if length of string col.error > 0:
@@ -2106,6 +2111,17 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             return ExprResult(code="(int64_t)time(NULL)", inferred_type="Int", error="", error_line=0)
         if bname == "current_dir":
             return ExprResult(code="_meme_current_dir()", inferred_type="String", error="", error_line=0)
+        if bname == "is_terminal":
+            return ExprResult(code="((bool)(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)))", inferred_type="Bool", error="", error_line=0)
+        if bname == "terminal_size":
+            return ExprResult(code="_meme_terminal_size()", inferred_type="Optional<TerminalSize>", error="", error_line=0)
+        if bname == "read_key":
+            if expr.child is nothing:
+                return ExprResult(code="_meme_read_key(false, 0LL)", inferred_type="Optional<String>", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_read_key(true, " + t_res.code + ")", inferred_type="Optional<String>", error="", error_line=0)
         if bname == "read_line_opt":
             return ExprResult(code="_meme_read_line_opt(\"\")", inferred_type="Optional<String>", error="", error_line=0)
         if bname == "run_command":
@@ -2279,6 +2295,23 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
         if length of string val_res.error > 0:
             return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=val_res.error, error_line=stmt.line)
         append pad + "_meme_set_env_var(" + vn_res.code + ", " + val_res.code + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "enter_raw_mode":
+        append pad + "_meme_enter_raw_mode();" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "exit_raw_mode":
+        append pad + "_meme_exit_raw_mode();" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "sleep_ms":
+        if stmt.child is nothing:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="construct 'sleep_ms' has no duration", error_line=stmt.line)
+        define d_res: ExprResult as transpile_expr(value of stmt.child, symbols, records, functions)
+        if length of string d_res.error > 0:
+            return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=d_res.error, error_line=stmt.line)
+        append pad + "_meme_sleep_ms(" + d_res.code + ");" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "fail":
@@ -2607,6 +2640,28 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
                 set fmt_pattern to fmt_pattern + "%s"
             set fmt_pattern to fmt_pattern + "\\n"
             append pad + "fprintf(stderr, \"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
+        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
+
+    if skind == "print-raw":
+        define arg_codes: List<String> as empty List<String>
+        define fmt_specs: List<String> as empty List<String>
+        for each a in stmt.children:
+            define a_res: ExprResult as transpile_expr(a, symbols, records, functions)
+            if length of string a_res.error > 0:
+                return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=a_res.error, error_line=a_res.error_line)
+            define fn: String as fmt_function_name(a_res.inferred_type)
+            append fn + "(" + a_res.code + ")" to arg_codes
+            append "%s" to fmt_specs
+        if length of arg_codes == 0:
+            append pad + "fflush(stdout);" to out_lines
+        else:
+            define fmt_pattern: String as ""
+            for i from 0 to length of fmt_specs - 1:
+                if i > 0:
+                    set fmt_pattern to fmt_pattern + " "
+                set fmt_pattern to fmt_pattern + "%s"
+            append pad + "printf(\"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
+            append pad + "fflush(stdout);" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "if":
@@ -3052,8 +3107,11 @@ function collect_types_from_expr_typed(expr: Node, symbols: List<VarSymbol>, rec
             if tname == "List<Int>" or tname == "List<Float>" or tname == "List<String>" or tname == "List<Bool>":
                 set out to add_type_recursive(out, tname)
                 set out to add_type_recursive(out, "Optional<" + tname + ">")
-        else if bname == "read_file" or bname == "read_line_opt":
+        else if bname == "read_file" or bname == "read_line_opt" or bname == "read_key":
             set out to add_type_recursive(out, "Optional<String>")
+        else if bname == "terminal_size":
+            set out to add_type_recursive(out, "TerminalSize")
+            set out to add_type_recursive(out, "Optional<TerminalSize>")
         else if bname == "run_command":
             set out to add_type_recursive(out, "ProcessResult")
             set out to add_type_recursive(out, "Optional<ProcessResult>")
@@ -3372,28 +3430,45 @@ function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
     define u_env: Bool as u.uses_set_env
     define u_rl: Bool as u.uses_rl_opt
     define u_inp: Bool as u.uses_input
+    define has_ts: Bool as u.has_terminal_size
+    define u_raw: Bool as u.uses_raw_mode
+    define u_ts: Bool as u.uses_terminal_size
+    define u_rk: Bool as u.uses_read_key
+    define u_slp: Bool as u.uses_sleep_ms
     define nkind: String as node.kind
     if nkind == "type":
         if not has_pr and type_mentions_name(node.value, "ProcessResult"):
             set has_pr to true
+        if not has_ts and type_mentions_name(node.value, "TerminalSize"):
+            set has_ts to true
     else if nkind == "signature":
-        if not has_pr and node.value starts with "-> ":
+        if node.value starts with "-> ":
             define sig_len: Int as length of string node.value
-            if sig_len > 3 and type_mentions_name(slice node.value from 3 to sig_len, "ProcessResult"):
-                set has_pr to true
+            if sig_len > 3:
+                define sig_ret: String as slice node.value from 3 to sig_len
+                if not has_pr and type_mentions_name(sig_ret, "ProcessResult"):
+                    set has_pr to true
+                if not has_ts and type_mentions_name(sig_ret, "TerminalSize"):
+                    set has_ts to true
     else if nkind == "define":
-        if not has_pr:
+        if not has_pr or not has_ts:
             define cpos: Int as index of ": " in node.value
             if cpos != -1:
                 define ann_t: String as slice node.value from cpos + 2 to length of string node.value
-                if type_mentions_name(ann_t, "ProcessResult"):
+                if not has_pr and type_mentions_name(ann_t, "ProcessResult"):
                     set has_pr to true
+                if not has_ts and type_mentions_name(ann_t, "TerminalSize"):
+                    set has_ts to true
     else if nkind == "record_init":
         if node.value == "ProcessResult":
             set has_pr to true
+        else if node.value == "TerminalSize":
+            set has_ts to true
     else if nkind == "empty_collection":
         if not has_pr and type_mentions_name(node.value, "ProcessResult"):
             set has_pr to true
+        if not has_ts and type_mentions_name(node.value, "TerminalSize"):
+            set has_ts to true
     else if nkind == "builtin":
         if node.value == "run_command":
             set has_pr to true
@@ -3404,17 +3479,28 @@ function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
             set u_cur to true
         else if node.value == "try_change_dir":
             set u_chg to true
+        else if node.value == "terminal_size":
+            set has_ts to true
+            set u_ts to true
+        else if node.value == "read_key":
+            set u_rk to true
         else if node.value == "read_line_opt":
             set u_rl to true
         else if node.value starts with "read ":
             set u_inp to true
         else if node.value == "read_json_record: ProcessResult" or node.value == "read_json_records: ProcessResult":
             set has_pr to true
+        else if node.value == "read_json_record: TerminalSize" or node.value == "read_json_records: TerminalSize":
+            set has_ts to true
     else if nkind == "change_dir":
         set u_chg to true
     else if nkind == "set_env_var":
         set u_env to true
-    define cur: ProcessUsage as ProcessUsage(has_process_result=has_pr, uses_run_cmd=u_cmd, uses_run_inter=u_inter, uses_cur_dir=u_cur, uses_chg_dir=u_chg, uses_set_env=u_env, uses_rl_opt=u_rl, uses_input=u_inp)
+    else if nkind == "enter_raw_mode" or nkind == "exit_raw_mode":
+        set u_raw to true
+    else if nkind == "sleep_ms":
+        set u_slp to true
+    define cur: ProcessUsage as ProcessUsage(has_process_result=has_pr, uses_run_cmd=u_cmd, uses_run_inter=u_inter, uses_cur_dir=u_cur, uses_chg_dir=u_chg, uses_set_env=u_env, uses_rl_opt=u_rl, uses_input=u_inp, has_terminal_size=has_ts, uses_raw_mode=u_raw, uses_terminal_size=u_ts, uses_read_key=u_rk, uses_sleep_ms=u_slp)
     if node.child is not nothing:
         set cur to scan_node_process_usage(value of node.child, cur)
     for each ch in node.children:
@@ -3472,13 +3558,19 @@ function transpile_file_to_result(path: String) -> TranspileResult:
 
     define parsed_roots: List<Node> as full_col.roots
 
-    define p_usage: ProcessUsage as ProcessUsage(has_process_result=false, uses_run_cmd=false, uses_run_inter=false, uses_cur_dir=false, uses_chg_dir=false, uses_set_env=false, uses_rl_opt=false, uses_input=false)
+    define p_usage: ProcessUsage as ProcessUsage(has_process_result=false, uses_run_cmd=false, uses_run_inter=false, uses_cur_dir=false, uses_chg_dir=false, uses_set_env=false, uses_rl_opt=false, uses_input=false, has_terminal_size=false, uses_raw_mode=false, uses_terminal_size=false, uses_read_key=false, uses_sleep_ms=false)
     for each m_root in parsed_roots:
         set p_usage to scan_node_process_usage(m_root, p_usage)
-    if p_usage.has_process_result:
+    if p_usage.has_process_result or p_usage.has_terminal_size:
         for each br in builtin_record_defs():
-            append br to records
-        set all_types to add_type_recursive(all_types, "ProcessResult")
+            if br.name == "ProcessResult" and p_usage.has_process_result:
+                append br to records
+            else if br.name == "TerminalSize" and p_usage.has_terminal_size:
+                append br to records
+        if p_usage.has_process_result:
+            set all_types to add_type_recursive(all_types, "ProcessResult")
+        if p_usage.has_terminal_size:
+            set all_types to add_type_recursive(all_types, "TerminalSize")
 
     for each m_root in parsed_roots:
         for each ms in m_root.children:
@@ -3533,7 +3625,7 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     define out_lines: List<String> as empty List<String>
     append "/* Generated by Memelang C transpiler */" to out_lines
 
-    for each h in get_c_headers(p_usage.uses_run_cmd or p_usage.uses_run_inter):
+    for each h in get_c_headers(p_usage.uses_run_cmd or p_usage.uses_run_inter, p_usage.uses_read_key, p_usage.uses_raw_mode or p_usage.uses_terminal_size):
         append h to out_lines
 
     for each l in get_c_runtime_helpers():
@@ -3693,6 +3785,10 @@ function transpile_file_to_result(path: String) -> TranspileResult:
 
     # Wave S1 subprocess and process control helpers (after record & optional types)
     for each l in get_c_process_helpers(p_usage.uses_run_cmd, p_usage.uses_run_inter, p_usage.uses_cur_dir, p_usage.uses_chg_dir, p_usage.uses_set_env, p_usage.uses_rl_opt, p_usage.uses_input):
+        append l to out_lines
+
+    # Wave S2 terminal control, key input, and timing helpers (after record & optional types)
+    for each l in get_c_terminal_helpers(p_usage.uses_raw_mode, p_usage.uses_terminal_size, p_usage.uses_read_key, p_usage.uses_sleep_ms):
         append l to out_lines
 
     # Function prototypes

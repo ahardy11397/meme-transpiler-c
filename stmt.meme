@@ -280,10 +280,14 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                     append stmt_node to statements
                     set idx to idx + 1
 
-        # 6. print <expr> / print error <expr>
+        # 6. print without newline <expr> / print error <expr> / print <expr>
         else if tok.value == "print":
             set is_handled to true
-            if num_toks > 1 and l_tokens[1].value == "error":
+            if num_toks >= 3 and l_tokens[1].kind != "string" and l_tokens[1].value == "without" and l_tokens[2].kind != "string" and l_tokens[2].value == "newline":
+                define args: List<Node> as parse_expr_list(l_tokens, 3, num_toks)
+                define stmt_node: Node as make_block("print-raw", "", stmt_line, args)
+                append stmt_node to statements
+            else if num_toks > 1 and l_tokens[1].value == "error":
                 define args: List<Node> as parse_expr_list(l_tokens, 2, num_toks)
                 define stmt_node: Node as make_block("print-err", "", stmt_line, args)
                 append stmt_node to statements
@@ -412,14 +416,34 @@ function parse_statements(lines: List<Line>, start_idx: Int, end_idx: Int, min_i
                 append stmt_node to statements
             set idx to idx + 1
 
-        # 12. exit with code <expr>
+        # 12. exit raw mode / exit with code <expr>
         else if tok.value == "exit":
-            if num_toks > 3 and l_tokens[1].value == "with" and l_tokens[2].value == "code":
+            if num_toks == 3 and l_tokens[1].kind != "string" and l_tokens[1].value == "raw" and l_tokens[2].kind != "string" and l_tokens[2].value == "mode":
+                set is_handled to true
+                define stmt_node: Node as make_node("exit_raw_mode", "", stmt_line, nothing, empty_nodes)
+                append stmt_node to statements
+                set idx to idx + 1
+            else if num_toks > 3 and l_tokens[1].value == "with" and l_tokens[2].value == "code":
                 set is_handled to true
                 define expr_res: ParseExprResult as parse_expr(l_tokens, 3, num_toks)
                 define stmt_node: Node as make_node("exit", "", stmt_line, optional expr_res.node, empty_nodes)
                 append stmt_node to statements
                 set idx to idx + 1
+
+        # 12a. enter raw mode
+        else if tok.kind != "string" and tok.value == "enter" and num_toks == 3 and l_tokens[1].kind != "string" and l_tokens[1].value == "raw" and l_tokens[2].kind != "string" and l_tokens[2].value == "mode":
+            set is_handled to true
+            define stmt_node: Node as make_node("enter_raw_mode", "", stmt_line, nothing, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
+
+        # 12b. sleep <expr> milliseconds
+        else if tok.kind != "string" and tok.value == "sleep" and num_toks >= 3 and l_tokens[num_toks - 1].kind != "string" and l_tokens[num_toks - 1].value == "milliseconds":
+            set is_handled to true
+            define ms_res: ParseExprResult as parse_expr(l_tokens, 1, num_toks - 1)
+            define stmt_node: Node as make_node("sleep_ms", "", stmt_line, optional ms_res.node, empty_nodes)
+            append stmt_node to statements
+            set idx to idx + 1
 
         # 13. use <module>
         else if tok.value == "use":
