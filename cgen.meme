@@ -2598,70 +2598,35 @@ function transpile_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<Reco
                 append pad + "_meme_list_" + mel + "_remove(&" + c_ident(tgt) + ", " + val_code + ");" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
-    if skind == "print":
+    if skind == "print" or skind == "print-err" or skind == "print-raw":
         define arg_codes: List<String> as empty List<String>
-        define fmt_specs: List<String> as empty List<String>
         for each a in stmt.children:
             define a_res: ExprResult as transpile_expr(a, symbols, records, functions)
             if length of string a_res.error > 0:
                 return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=a_res.error, error_line=a_res.error_line)
             define fn: String as fmt_function_name(a_res.inferred_type)
             append fn + "(" + a_res.code + ")" to arg_codes
-            append "%s" to fmt_specs
-        if length of arg_codes == 0:
-            append pad + "printf(\"\\n\");" to out_lines
+        define n_args: Int as length of arg_codes
+        if n_args == 0:
+            if skind == "print-raw":
+                append pad + "fflush(stdout);" to out_lines
+            else if skind == "print-err":
+                append pad + "fprintf(stderr, \"\\n\");" to out_lines
+            else:
+                append pad + "printf(\"\\n\");" to out_lines
         else:
             define fmt_pattern: String as ""
-            for i from 0 to length of fmt_specs - 1:
+            for i from 0 to n_args - 1:
                 if i > 0:
                     set fmt_pattern to fmt_pattern + " "
                 set fmt_pattern to fmt_pattern + "%s"
-            set fmt_pattern to fmt_pattern + "\\n"
-            append pad + "printf(\"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
-        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
-
-    if skind == "print-err":
-        define arg_codes: List<String> as empty List<String>
-        define fmt_specs: List<String> as empty List<String>
-        for each a in stmt.children:
-            define a_res: ExprResult as transpile_expr(a, symbols, records, functions)
-            if length of string a_res.error > 0:
-                return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=a_res.error, error_line=a_res.error_line)
-            define fn: String as fmt_function_name(a_res.inferred_type)
-            append fn + "(" + a_res.code + ")" to arg_codes
-            append "%s" to fmt_specs
-        if length of arg_codes == 0:
-            append pad + "fprintf(stderr, \"\\n\");" to out_lines
-        else:
-            define fmt_pattern: String as ""
-            for i from 0 to length of fmt_specs - 1:
-                if i > 0:
-                    set fmt_pattern to fmt_pattern + " "
-                set fmt_pattern to fmt_pattern + "%s"
-            set fmt_pattern to fmt_pattern + "\\n"
-            append pad + "fprintf(stderr, \"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
-        return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
-
-    if skind == "print-raw":
-        define arg_codes: List<String> as empty List<String>
-        define fmt_specs: List<String> as empty List<String>
-        for each a in stmt.children:
-            define a_res: ExprResult as transpile_expr(a, symbols, records, functions)
-            if length of string a_res.error > 0:
-                return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error=a_res.error, error_line=a_res.error_line)
-            define fn: String as fmt_function_name(a_res.inferred_type)
-            append fn + "(" + a_res.code + ")" to arg_codes
-            append "%s" to fmt_specs
-        if length of arg_codes == 0:
-            append pad + "fflush(stdout);" to out_lines
-        else:
-            define fmt_pattern: String as ""
-            for i from 0 to length of fmt_specs - 1:
-                if i > 0:
-                    set fmt_pattern to fmt_pattern + " "
-                set fmt_pattern to fmt_pattern + "%s"
-            append pad + "printf(\"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
-            append pad + "fflush(stdout);" to out_lines
+            if skind == "print-err":
+                append pad + "fprintf(stderr, \"" + fmt_pattern + "\\n\", " + join_comma(arg_codes) + ");" to out_lines
+            else if skind == "print-raw":
+                append pad + "printf(\"" + fmt_pattern + "\", " + join_comma(arg_codes) + ");" to out_lines
+                append pad + "fflush(stdout);" to out_lines
+            else:
+                append pad + "printf(\"" + fmt_pattern + "\\n\", " + join_comma(arg_codes) + ");" to out_lines
         return StmtResult(lines=out_lines, new_symbols=out_syms, new_records=out_recs, new_functions=out_fns, used_modules=out_mods, error="", error_line=0)
 
     if skind == "if":
