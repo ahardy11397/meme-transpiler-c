@@ -621,6 +621,7 @@ function emit_set_proto(el_t: String, records: List<RecordDef>) -> List<String>:
     if has_record(records, el_t):
         append "static inline int _meme_set_cmp_" + m_type + "(" + c_elem + " a, " + c_elem + " b);" to out
     append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_new(void);" to out
+    append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_literal(int64_t count, " + c_elem + " const* items);" to out
     append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_copy(meme_set_" + m_type + " s);" to out
     append "static inline void _meme_set_" + m_type + "_add(meme_set_" + m_type + "* s, " + c_elem + " val);" to out
     append "static inline void _meme_set_" + m_type + "_remove(meme_set_" + m_type + "* s, " + c_elem + " val);" to out
@@ -691,6 +692,13 @@ function emit_set_body(el_t: String, records: List<RecordDef>) -> List<String>:
     append "    for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];" to out
     append "    s->data[ins] = " + c_copy_expr("val", el_t, records) + ";" to out
     append "    s->len++;" to out
+    append "}" to out
+    append "static inline meme_set_" + m_type + " _meme_set_" + m_type + "_literal(int64_t count, " + c_elem + " const* items) {" to out
+    append "    meme_set_" + m_type + " s = _meme_set_" + m_type + "_new();" to out
+    append "    for (int64_t i = 0; i < count; ++i) {" to out
+    append "        _meme_set_" + m_type + "_add(&s, items[i]);" to out
+    append "    }" to out
+    append "    return s;" to out
     append "}" to out
     append "static inline void _meme_set_" + m_type + "_remove(meme_set_" + m_type + "* s, " + c_elem + " val) {" to out
     append "    int64_t idx = _meme_set_" + m_type + "_find(s, val);" to out
@@ -1605,6 +1613,27 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
         define code_str: String as "_meme_list_" + m_el + "_create(" + text of n_elems + "LL, (" + c_el + "[]){ " + joined + " })"
         return ExprResult(code=code_str, inferred_type="List<" + elem_t + ">", error="", error_line=0)
 
+    if ekind == "set":
+        define el_codes: List<String> as empty List<String>
+        define elem_t: String as "unknown"
+        for each c in expr.children:
+            define c_res: ExprResult as transpile_expr(c, symbols, records, functions)
+            if length of string c_res.error > 0:
+                return c_res
+            append c_res.code to el_codes
+            if elem_t == "unknown":
+                set elem_t to c_res.inferred_type
+        if elem_t == "unknown":
+            set elem_t to "Int"
+        define m_el: String as mangle_type(elem_t)
+        define c_el: String as c_type(elem_t)
+        define n_elems: Int as length of el_codes
+        if n_elems == 0:
+            return ExprResult(code="_meme_set_" + m_el + "_new()", inferred_type="Set<" + elem_t + ">", error="", error_line=0)
+        define joined: String as join_comma(el_codes)
+        define code_str: String as "_meme_set_" + m_el + "_literal(" + text of n_elems + "LL, (" + c_el + "[]){ " + joined + " })"
+        return ExprResult(code=code_str, inferred_type="Set<" + elem_t + ">", error="", error_line=0)
+
     if ekind == "record_init":
         define rec_name: String as expr.value
         define field_codes: List<String> as empty List<String>
@@ -1771,6 +1800,8 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
         define lt: String as l_res.inferred_type
         define rt: String as r_res.inferred_type
 
+        if op == "//":
+            return ExprResult(code="_meme_int_div(" + l_res.code + ", " + r_res.code + ")", inferred_type="Int", error="", error_line=0)
         if op == "/":
             if lt == "Int" and rt == "Int":
                 return ExprResult(code="_meme_int_div(" + l_res.code + ", " + r_res.code + ")", inferred_type="Int", error="", error_line=0)
@@ -3037,7 +3068,7 @@ function add_type_recursive(types: List<String>, t: String) -> List<String>:
 function collect_types_from_expr_typed(expr: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>, types: List<String>) -> List<String>:
     define out: List<String> as types
     define ekind: String as expr.kind
-    if ekind == "map" or ekind == "list" or ekind == "optional":
+    if ekind == "map" or ekind == "set" or ekind == "list" or ekind == "optional":
         define inf: InferResult as infer_expr(expr, symbols, records, functions)
         if inf.inferred_type != "" and inf.inferred_type != "unknown" and inf.inferred_type != "Optional<Void>" and inf.inferred_type != "List<unknown>":
             set out to add_type_recursive(out, inf.inferred_type)

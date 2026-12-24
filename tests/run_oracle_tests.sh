@@ -224,7 +224,8 @@ run_oracle_case "batch_c2_json_opt" "$REPO_DIR/tests/fixtures/batch_c2_json_opt.
 run_oracle_case "batch_c2_sort_filter" "$REPO_DIR/tests/fixtures/batch_c2_sort_filter.meme"
 run_oracle_case "batch_c2_match" "$REPO_DIR/tests/fixtures/batch_c2_match.meme"
 run_negative_check_case "batch_c2_empty_map_err" "$REPO_DIR/tests/fixtures/batch_c2_empty_map_err.meme"
-run_negative_check_case "batch_c2_set_lit_err" "$REPO_DIR/tests/fixtures/batch_c2_set_lit_err.meme"
+# Note: batch_c2_set_lit_err.meme (`define s as {1, 2}`) became valid in v0.8.0 Batch 1;
+# set literals are now verified end-to-end by 544_set_literals_and_int_div and 08_v080_parity_test.meme.
 run_negative_check_case "batch_c2_match_dup_err" "$REPO_DIR/tests/fixtures/batch_c2_match_dup_err.meme"
 run_negative_check_case "batch_c2_match_nonlit_err" "$REPO_DIR/tests/fixtures/batch_c2_match_nonlit_err.meme"
 run_negative_check_case "batch_c2_match_noreturn_err" "$REPO_DIR/tests/fixtures/batch_c2_match_noreturn_err.meme"
@@ -758,6 +759,13 @@ fi
 if [ -f "$UMBRELLA_DIR/examples/advanced/543_terminal_and_timing.meme" ]; then
     run_oracle_case_stdin "543_terminal_and_timing" "$UMBRELLA_DIR/examples/advanced/543_terminal_and_timing.meme" ""
 fi
+if [ -f "$UMBRELLA_DIR/examples/advanced/544_set_literals_and_int_div.meme" ]; then
+    run_oracle_case_stdin "544_set_literals_and_int_div" "$UMBRELLA_DIR/examples/advanced/544_set_literals_and_int_div.meme" ""
+fi
+run_oracle_case_stdin "v080_map_neg_key" "$REPO_DIR/tests/fixtures/v080_map_neg_key.meme" ""
+run_negative_check_case "v080_neg_list_idx_err" "$REPO_DIR/tests/fixtures/v080_neg_list_idx_err.meme"
+run_negative_check_case "v080_float_int_div_err" "$REPO_DIR/tests/fixtures/v080_float_int_div_err.meme"
+run_negative_check_case "v080_zero_int_div_err" "$REPO_DIR/tests/fixtures/v080_zero_int_div_err.meme"
 run_oracle_case_stdin "wave_s2_terminal" "$REPO_DIR/tests/fixtures/wave_s2_terminal.meme" "a\nb"
 run_oracle_case_stdin "wave_s2_record_only" "$REPO_DIR/tests/fixtures/wave_s2_record_only.meme" ""
 

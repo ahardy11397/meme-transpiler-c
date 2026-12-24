@@ -1204,6 +1204,11 @@ typedef struct {
     int64_t len;
     int64_t cap;
 } meme_set_String;
+// Optional<Int>
+typedef struct {
+    bool present;
+    int64_t value;
+} meme_opt_Int;
 // Optional<Node>
 typedef struct {
     bool present;
@@ -1517,6 +1522,7 @@ static inline void _meme_list_Node_remove_last(meme_list_Node* l);
 static inline const char* _meme_fmt_list_Node(meme_list_Node l);
 static inline bool _meme_list_Node_eq(meme_list_Node a, meme_list_Node b);
 static inline meme_set_String _meme_set_String_new(void);
+static inline meme_set_String _meme_set_String_literal(int64_t count, const char* const* items);
 static inline meme_set_String _meme_set_String_copy(meme_set_String s);
 static inline void _meme_set_String_add(meme_set_String* s, const char* val);
 static inline void _meme_set_String_remove(meme_set_String* s, const char* val);
@@ -1634,6 +1640,11 @@ static inline FnDef _meme_opt_FnDef_unwrap(meme_opt_FnDef opt);
 static inline meme_opt_FnDef _meme_opt_FnDef_copy(meme_opt_FnDef opt);
 static inline const char* _meme_fmt_opt_FnDef(meme_opt_FnDef opt);
 static inline bool _meme_opt_FnDef_eq(meme_opt_FnDef a, meme_opt_FnDef b);
+static inline meme_opt_Int _meme_opt_Int_some(int64_t val);
+static inline int64_t _meme_opt_Int_unwrap(meme_opt_Int opt);
+static inline meme_opt_Int _meme_opt_Int_copy(meme_opt_Int opt);
+static inline const char* _meme_fmt_opt_Int(meme_opt_Int opt);
+static inline bool _meme_opt_Int_eq(meme_opt_Int a, meme_opt_Int b);
 static inline meme_opt_ProcessResult _meme_opt_ProcessResult_some(ProcessResult val);
 static inline ProcessResult _meme_opt_ProcessResult_unwrap(meme_opt_ProcessResult opt);
 static inline meme_opt_ProcessResult _meme_opt_ProcessResult_copy(meme_opt_ProcessResult opt);
@@ -2766,6 +2777,13 @@ static inline void _meme_set_String_add(meme_set_String* s, const char* val) {
     for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];
     s->data[ins] = val;
     s->len++;
+}
+static inline meme_set_String _meme_set_String_literal(int64_t count, const char* const* items) {
+    meme_set_String s = _meme_set_String_new();
+    for (int64_t i = 0; i < count; ++i) {
+        _meme_set_String_add(&s, items[i]);
+    }
+    return s;
 }
 static inline void _meme_set_String_remove(meme_set_String* s, const char* val) {
     int64_t idx = _meme_set_String_find(s, val);
@@ -3976,6 +3994,34 @@ static inline bool _meme_opt_FnDef_eq(meme_opt_FnDef a, meme_opt_FnDef b) {
     if (!a.present) return true;
     if (a.value == NULL || b.value == NULL) return a.value == b.value;
     return FnDef_eq(*a.value, *b.value);
+}
+static inline meme_opt_Int _meme_opt_Int_some(int64_t val) {
+    meme_opt_Int o;
+    o.present = true; o.value = val;
+    return o;
+}
+static inline int64_t _meme_opt_Int_unwrap(meme_opt_Int opt) {
+    if (!opt.present) {
+        printf("Unwrap failed: Optional value is nothing\n");
+        exit(1);
+    }
+    return opt.value;
+}
+static inline meme_opt_Int _meme_opt_Int_copy(meme_opt_Int opt) {
+    if (!opt.present) return opt;
+    meme_opt_Int res;
+    res.present = true;
+    res.value = opt.value;
+    return res;
+}
+static inline const char* _meme_fmt_opt_Int(meme_opt_Int opt) {
+    if (opt.present) return _meme_fmt_int(opt.value);
+    return "None";
+}
+static inline bool _meme_opt_Int_eq(meme_opt_Int a, meme_opt_Int b) {
+    if (a.present != b.present) return false;
+    if (!a.present) return true;
+    return (a.value == b.value);
 }
 static inline meme_opt_ProcessResult _meme_opt_ProcessResult_some(ProcessResult val) {
     meme_opt_ProcessResult o;
@@ -5285,6 +5331,8 @@ static meme_opt_String lookup_symbol(meme_list_VarSymbol, const char*);
 static bool is_declared_in_current_scope(meme_list_VarSymbol, const char*, int64_t);
 static InferResult ok_infer(const char*);
 static InferResult err_infer(const char*, int64_t, const char*);
+static meme_opt_Int extract_negative_int_literal(Node);
+static bool is_literal_zero_node(Node);
 static InferResult infer_expr(Node, meme_list_VarSymbol, meme_list_RecordDef, meme_list_FnDef);
 static const char* find_filter_item_var(Node, meme_list_VarSymbol);
 static bool block_returns_on_all_paths(meme_list_Node);
@@ -5804,7 +5852,7 @@ static meme_list_Token tokenize(const char* source) {
                     if (((i + 1LL) < n)) {
                         const char* two = _meme_str_slice(src_line, i, (i + 2LL));
                         (void)two;
-                        if ((((((strcmp(two, "==") == 0) || (strcmp(two, "!=") == 0)) || (strcmp(two, ">=") == 0)) || (strcmp(two, "<=") == 0)) || (strcmp(two, "->") == 0))) {
+                        if (((((((strcmp(two, "==") == 0) || (strcmp(two, "!=") == 0)) || (strcmp(two, ">=") == 0)) || (strcmp(two, "<=") == 0)) || (strcmp(two, "->") == 0)) || (strcmp(two, "//") == 0))) {
                             _meme_list_Token_append(&tokens, (Token){ .kind = "operator", .value = two, .line = line, .col = col });
                             col = (col + 2LL);
                             i = (i + 2LL);
@@ -5938,7 +5986,7 @@ static bool is_unary_case_operand_next(Token tok) {
     if (((((((strcmp(v, ")") == 0) || (strcmp(v, "]") == 0)) || (strcmp(v, ",") == 0)) || (strcmp(v, ".") == 0)) || (strcmp(v, "[") == 0)) || (strcmp(v, ":") == 0))) {
         return false;
     }
-    if ((((((strcmp(v, "+") == 0) || (strcmp(v, "-") == 0)) || (strcmp(v, "*") == 0)) || (strcmp(v, "/") == 0)) || (strcmp(v, "%") == 0))) {
+    if (((((((strcmp(v, "+") == 0) || (strcmp(v, "-") == 0)) || (strcmp(v, "*") == 0)) || (strcmp(v, "/") == 0)) || (strcmp(v, "//") == 0)) || (strcmp(v, "%") == 0))) {
         return false;
     }
     if (((((((strcmp(v, "==") == 0) || (strcmp(v, "!=") == 0)) || (strcmp(v, "<") == 0)) || (strcmp(v, ">") == 0)) || (strcmp(v, "<=") == 0)) || (strcmp(v, ">=") == 0))) {
@@ -6121,7 +6169,7 @@ static int64_t scan_stop_tok_end(meme_list_Token tokens, int64_t start_pos, int6
             if (((stop_arith && (scan_k > start_pos)) && (strcmp(_meme_list_Token_get(tokens, scan_k).kind, "string") != 0))) {
                 const char* kv = _meme_list_Token_get(tokens, scan_k).value;
                 (void)kv;
-                if ((((((strcmp(kv, "+") == 0) || (strcmp(kv, "-") == 0)) || (strcmp(kv, "*") == 0)) || (strcmp(kv, "/") == 0)) || (strcmp(kv, "%") == 0))) {
+                if (((((((strcmp(kv, "+") == 0) || (strcmp(kv, "-") == 0)) || (strcmp(kv, "*") == 0)) || (strcmp(kv, "/") == 0)) || (strcmp(kv, "//") == 0)) || (strcmp(kv, "%") == 0))) {
                     return scan_k;
                 }
             }
@@ -6390,6 +6438,10 @@ static ParseExprResult parse_map_entries(meme_list_Token tokens, int64_t start_p
         _meme_list_Int_append(&spans_start, cur_start);
         _meme_list_Int_append(&spans_end, end_pos);
     }
+    bool is_map = false;
+    (void)is_map;
+    bool is_set = false;
+    (void)is_set;
     {
         int64_t _start = 0LL;
         int64_t _end = (((int64_t)(spans_start).len) - 1LL);
@@ -6440,19 +6492,38 @@ static ParseExprResult parse_map_entries(meme_list_Token tokens, int64_t start_p
                     }
                 }
             }
-            if ((((colon_pos == (-1LL)) || (colon_pos == es)) || ((colon_pos + 1LL) >= ee))) {
-                return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), start_pos, end_pos), line_num), .next_pos = end_pos, .has_error = true };
+            if ((si == 0LL)) {
+                if ((colon_pos != (-1LL))) {
+                    is_map = true;
+                } else {
+                    is_set = true;
+                }
             }
-            ParseExprResult k_res = parse_expr(_meme_list_Token_copy(tokens), es, colon_pos);
-            (void)k_res;
-            ParseExprResult v_res = parse_expr(_meme_list_Token_copy(tokens), (colon_pos + 1LL), ee);
-            (void)v_res;
-            meme_list_Node kv_list = _meme_list_Node_new();
-            (void)kv_list;
-            _meme_list_Node_append(&kv_list, Node_copy(k_res.node));
-            _meme_list_Node_append(&kv_list, Node_copy(v_res.node));
-            _meme_list_Node_append(&entries, make_block("map_entry", "", _meme_list_Token_get(tokens, es).line, _meme_list_Node_copy(kv_list)));
+            if (is_map) {
+                if ((((colon_pos == (-1LL)) || (colon_pos == es)) || ((colon_pos + 1LL) >= ee))) {
+                    return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), start_pos, end_pos), line_num), .next_pos = end_pos, .has_error = true };
+                }
+                ParseExprResult k_res = parse_expr(_meme_list_Token_copy(tokens), es, colon_pos);
+                (void)k_res;
+                ParseExprResult v_res = parse_expr(_meme_list_Token_copy(tokens), (colon_pos + 1LL), ee);
+                (void)v_res;
+                meme_list_Node kv_list = _meme_list_Node_new();
+                (void)kv_list;
+                _meme_list_Node_append(&kv_list, Node_copy(k_res.node));
+                _meme_list_Node_append(&kv_list, Node_copy(v_res.node));
+                _meme_list_Node_append(&entries, make_block("map_entry", "", _meme_list_Token_get(tokens, es).line, _meme_list_Node_copy(kv_list)));
+            } else {
+                if ((colon_pos != (-1LL))) {
+                    return (ParseExprResult){ .node = make_opaque(tokens_to_string(_meme_list_Token_copy(tokens), start_pos, end_pos), line_num), .next_pos = end_pos, .has_error = true };
+                }
+                ParseExprResult el_res = parse_expr(_meme_list_Token_copy(tokens), es, ee);
+                (void)el_res;
+                _meme_list_Node_append(&entries, Node_copy(el_res.node));
+            }
         }
+    }
+    if (is_set) {
+        return (ParseExprResult){ .node = make_block("set", "", line_num, _meme_list_Node_copy(entries)), .next_pos = end_pos, .has_error = false };
     }
     return (ParseExprResult){ .node = make_block("map", "", line_num, _meme_list_Node_copy(entries)), .next_pos = end_pos, .has_error = false };
 }
@@ -7669,7 +7740,7 @@ static ParseExprResult parse_expr(meme_list_Token tokens, int64_t pos, int64_t e
                     op_str = tok.value;
                     op_prec = 4LL;
                     op_len = 1LL;
-                } else if ((((strcmp(tok.value, "*") == 0) || (strcmp(tok.value, "/") == 0)) || (strcmp(tok.value, "%") == 0))) {
+                } else if (((((strcmp(tok.value, "*") == 0) || (strcmp(tok.value, "/") == 0)) || (strcmp(tok.value, "//") == 0)) || (strcmp(tok.value, "%") == 0))) {
                     op_str = tok.value;
                     op_prec = 5LL;
                     op_len = 1LL;
@@ -9223,6 +9294,44 @@ static InferResult err_infer(const char* t, int64_t line, const char* msg) {
     return (InferResult){ .inferred_type = t, .errors = _meme_list_TypeError_copy(errs) };
 }
 
+static meme_opt_Int extract_negative_int_literal(Node node) {
+    (void)node;
+    node = Node_copy(node);
+    if ((strcmp(node.kind, "int") == 0)) {
+        int64_t iv = __extension__ ({ int64_t _meme_val = 0; _meme_try_parse_int(node.value, &_meme_val) ? _meme_val : (0LL); });
+        (void)iv;
+        if ((iv < 0LL)) {
+            return _meme_opt_Int_some(iv);
+        }
+    }
+    if ((((strcmp(node.kind, "unary_op") == 0) && (strcmp(node.value, "-") == 0)) && ((_meme_opt_Node_copy(node.child)).present))) {
+        Node inner = _meme_opt_Node_unwrap(_meme_opt_Node_copy(node.child));
+        (void)inner;
+        if ((strcmp(inner.kind, "int") == 0)) {
+            int64_t iv = __extension__ ({ int64_t _meme_val = 0; _meme_try_parse_int(inner.value, &_meme_val) ? _meme_val : (0LL); });
+            (void)iv;
+            if ((iv > 0LL)) {
+                return _meme_opt_Int_some((0LL - iv));
+            }
+        }
+    }
+    return (meme_opt_Int){0};
+}
+
+static bool is_literal_zero_node(Node node) {
+    (void)node;
+    node = Node_copy(node);
+    if ((strcmp(node.kind, "int") == 0)) {
+        return (__extension__ ({ int64_t _meme_val = 0; _meme_try_parse_int(node.value, &_meme_val) ? _meme_val : (1LL); }) == 0LL);
+    }
+    if ((strcmp(node.kind, "float") == 0)) {
+        const char* fv = _meme_trim(node.value);
+        (void)fv;
+        return (((strcmp(fv, "0.0") == 0) || (strcmp(fv, "0") == 0)) || (strcmp(fv, "0.00") == 0));
+    }
+    return false;
+}
+
 static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_RecordDef records, meme_list_FnDef functions) {
     (void)expr;
     expr = Node_copy(expr);
@@ -9349,6 +9458,53 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             }
         }
         return (InferResult){ .inferred_type = map_t, .errors = _meme_list_TypeError_copy(errs) };
+    }
+    if ((strcmp(ekind, "set") == 0)) {
+        int64_t num_elems = ((int64_t)(_meme_list_Node_copy(expr.children)).len);
+        (void)num_elems;
+        if ((num_elems == 0LL)) {
+            return err_infer("unknown", expr.line, "cannot infer type of empty literal {}; use empty Map<K, V> or empty Set<T>");
+        }
+        meme_list_TypeError errs = _meme_list_TypeError_new();
+        (void)errs;
+        InferResult first_res = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+        (void)first_res;
+        {
+            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(first_res.errors));
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                (void)e;
+                _meme_list_TypeError_append(&errs, e);
+            }
+        }
+        const char* elem_t = first_res.inferred_type;
+        (void)elem_t;
+        if ((strcmp(elem_t, "unknown") != 0)) {
+            if ((((((strcmp(elem_t, "Int") != 0) && (strcmp(elem_t, "Float") != 0)) && (strcmp(elem_t, "Bool") != 0)) && (strcmp(elem_t, "String") != 0)) && (!has_record(_meme_list_RecordDef_copy(records), elem_t)))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("Set element type must be Int, Float, Bool, String, or record, got ", elem_t) });
+            }
+        }
+        {
+            int64_t _start = 1LL;
+            int64_t _end = (num_elems - 1LL);
+            for (int64_t i = _start; i <= _end; ++i) {
+                (void)i;
+                InferResult er = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), i), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)er;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(er.errors));
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                if ((((!types_compatible(elem_t, er.inferred_type)) && (strcmp(er.inferred_type, "unknown") != 0)) && (strcmp(elem_t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = _meme_list_Node_get(_meme_list_Node_copy(expr.children), i).line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("Set literal element type mismatch: expected ", elem_t), ", got "), er.inferred_type) });
+                }
+            }
+        }
+        return (InferResult){ .inferred_type = _meme_str_concat(_meme_str_concat("Set<", elem_t), ">"), .errors = _meme_list_TypeError_copy(errs) };
     }
     if ((strcmp(ekind, "map_get_default") == 0)) {
         if (((!(_meme_opt_Node_copy(expr.child)).present) || (((int64_t)(_meme_list_Node_copy(expr.children)).len) < 2LL))) {
@@ -9590,6 +9746,13 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
             if (((strcmp(idx_t, "Int") != 0) && (strcmp(idx_t, "unknown") != 0))) {
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("list index must be Int, got ", idx_t) });
             }
+            meme_opt_Int neg_idx_opt = extract_negative_int_literal(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 0LL));
+            (void)neg_idx_opt;
+            if (((neg_idx_opt).present)) {
+                int64_t neg_v = _meme_opt_Int_unwrap(neg_idx_opt);
+                (void)neg_v;
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("Negative list index (", _meme_fmt_int(neg_v)), ") is not allowed; use positive index length of list - "), _meme_fmt_int((0LL - neg_v))), " instead") });
+            }
             return (InferResult){ .inferred_type = element_type_of(target_t), .errors = _meme_list_TypeError_copy(errs) };
         }
         if (_meme_starts_with(target_t, "Map<")) {
@@ -9814,6 +9977,13 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 if (((strcmp(i_res.inferred_type, "Int") != 0) && (strcmp(i_res.inferred_type, "unknown") != 0))) {
                     _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("char at index must be Int, got ", i_res.inferred_type) });
                 }
+                meme_opt_Int neg_ch_opt = extract_negative_int_literal(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 0LL));
+                (void)neg_ch_opt;
+                if (((neg_ch_opt).present)) {
+                    int64_t neg_cv = _meme_opt_Int_unwrap(neg_ch_opt);
+                    (void)neg_cv;
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("Negative string index (", _meme_fmt_int(neg_cv)), ") is not allowed; use positive index length of string - "), _meme_fmt_int((0LL - neg_cv))), " instead") });
+                }
                 if (((strcmp(s_res.inferred_type, "String") != 0) && (strcmp(s_res.inferred_type, "unknown") != 0))) {
                     _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("char at target must be String, got ", s_res.inferred_type) });
                 }
@@ -9859,6 +10029,20 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 }
                 if ((((strcmp(f_res.inferred_type, "Int") != 0) && (strcmp(f_res.inferred_type, "unknown") != 0)) || ((strcmp(t_res.inferred_type, "Int") != 0) && (strcmp(t_res.inferred_type, "unknown") != 0)))) {
                     _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = "slice bounds must be Int" });
+                }
+                meme_opt_Int neg_fs_opt = extract_negative_int_literal(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 1LL));
+                (void)neg_fs_opt;
+                if (((neg_fs_opt).present)) {
+                    int64_t neg_fv = _meme_opt_Int_unwrap(neg_fs_opt);
+                    (void)neg_fv;
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat("Negative string slice index (", _meme_fmt_int(neg_fv)), ") is not allowed") });
+                }
+                meme_opt_Int neg_ts_opt = extract_negative_int_literal(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 2LL));
+                (void)neg_ts_opt;
+                if (((neg_ts_opt).present)) {
+                    int64_t neg_tv = _meme_opt_Int_unwrap(neg_ts_opt);
+                    (void)neg_tv;
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat("Negative string slice index (", _meme_fmt_int(neg_tv)), ") is not allowed") });
                 }
             }
             return (InferResult){ .inferred_type = "String", .errors = _meme_list_TypeError_copy(errs) };
@@ -9915,6 +10099,13 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 }
                 if (((strcmp(a_res.inferred_type, "Int") != 0) && (strcmp(a_res.inferred_type, "unknown") != 0))) {
                     _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("argument index must be Int, got ", a_res.inferred_type) });
+                }
+                meme_opt_Int neg_arg_opt = extract_negative_int_literal(_meme_opt_Node_unwrap(_meme_opt_Node_copy(expr.child)));
+                (void)neg_arg_opt;
+                if (((neg_arg_opt).present)) {
+                    int64_t neg_av = _meme_opt_Int_unwrap(neg_arg_opt);
+                    (void)neg_av;
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat("Negative argument index (", _meme_fmt_int(neg_av)), ") is not allowed") });
                 }
             }
             return (InferResult){ .inferred_type = "String", .errors = _meme_list_TypeError_copy(errs) };
@@ -10509,6 +10700,18 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("incompatible operand types for +: ", left_t), " and "), right_t) });
             }
             return (InferResult){ .inferred_type = "unknown", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if (((((strcmp(op, "/") == 0) || (strcmp(op, "//") == 0)) || (strcmp(op, "%") == 0)) && is_literal_zero_node(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 1LL)))) {
+            _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat("Division or modulo by literal zero (", op), " 0)") });
+        }
+        if ((strcmp(op, "//") == 0)) {
+            if (((strcmp(left_t, "Int") == 0) && (strcmp(right_t, "Int") == 0))) {
+                return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(errs) };
+            }
+            if (((strcmp(left_t, "unknown") != 0) && (strcmp(right_t, "unknown") != 0))) {
+                _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat("incompatible operand types for //: ", left_t), " and "), right_t) });
+            }
+            return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(errs) };
         }
         if ((((strcmp(op, "-") == 0) || (strcmp(op, "*") == 0)) || (strcmp(op, "/") == 0))) {
             if (((strcmp(left_t, "Int") == 0) && (strcmp(right_t, "Int") == 0))) {
@@ -11225,6 +11428,13 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
                         if (((strcmp(idx_inf.inferred_type, "Int") != 0) && (strcmp(idx_inf.inferred_type, "unknown") != 0))) {
                             _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("list index must be Int, got ", idx_inf.inferred_type) });
                         }
+                        meme_opt_Int neg_si_opt = extract_negative_int_literal(Node_copy(idx_expr_res.node));
+                        (void)neg_si_opt;
+                        if (((neg_si_opt).present)) {
+                            int64_t neg_sv = _meme_opt_Int_unwrap(neg_si_opt);
+                            (void)neg_sv;
+                            _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat(_meme_str_concat("Negative list set index (", _meme_fmt_int(neg_sv)), ") is not allowed") });
+                        }
                         const char* elem_t = element_type_of(base_t);
                         (void)elem_t;
                         if (((!types_compatible(elem_t, val_t)) && (strcmp(val_t, "unknown") != 0))) {
@@ -11383,6 +11593,15 @@ static CheckStmtResult check_stmt(Node stmt, meme_list_VarSymbol symbols, meme_l
             if (_meme_starts_with(tgt_t, "List<")) {
                 if (((((_meme_opt_Node_copy(stmt.child)).present) && (strcmp(val_t, "Int") != 0)) && (strcmp(val_t, "unknown") != 0))) {
                     _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat("list remove index must be Int, got ", val_t) });
+                }
+                if (((_meme_opt_Node_copy(stmt.child)).present)) {
+                    meme_opt_Int neg_rm_opt = extract_negative_int_literal(_meme_opt_Node_unwrap(_meme_opt_Node_copy(stmt.child)));
+                    (void)neg_rm_opt;
+                    if (((neg_rm_opt).present)) {
+                        int64_t neg_rv = _meme_opt_Int_unwrap(neg_rm_opt);
+                        (void)neg_rv;
+                        _meme_list_TypeError_append(&errs, (TypeError){ .line = stmt.line, .message = _meme_str_concat(_meme_str_concat("Negative list remove index (", _meme_fmt_int(neg_rv)), ") is not allowed") });
+                    }
                 }
             } else if (_meme_starts_with(tgt_t, "Set<")) {
                 const char* elem_t = element_type_of(tgt_t);
@@ -16343,6 +16562,7 @@ static meme_list_String emit_set_proto(const char* el_t, meme_list_RecordDef rec
         _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline int _meme_set_cmp_", m_type), "("), c_elem), " a, "), c_elem), " b);"));
     }
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline meme_set_", m_type), " _meme_set_"), m_type), "_new(void);"));
+    _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline meme_set_", m_type), " _meme_set_"), m_type), "_literal(int64_t count, "), c_elem), " const* items);"));
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline meme_set_", m_type), " _meme_set_"), m_type), "_copy(meme_set_"), m_type), " s);"));
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline void _meme_set_", m_type), "_add(meme_set_"), m_type), "* s, "), c_elem), " val);"));
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline void _meme_set_", m_type), "_remove(meme_set_"), m_type), "* s, "), c_elem), " val);"));
@@ -16446,6 +16666,13 @@ static meme_list_String emit_set_body(const char* el_t, meme_list_RecordDef reco
     _meme_list_String_append(&out, "    for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];");
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat("    s->data[ins] = ", c_copy_expr("val", el_t, _meme_list_RecordDef_copy(records))), ";"));
     _meme_list_String_append(&out, "    s->len++;");
+    _meme_list_String_append(&out, "}");
+    _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline meme_set_", m_type), " _meme_set_"), m_type), "_literal(int64_t count, "), c_elem), " const* items) {"));
+    _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("    meme_set_", m_type), " s = _meme_set_"), m_type), "_new();"));
+    _meme_list_String_append(&out, "    for (int64_t i = 0; i < count; ++i) {");
+    _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat("        _meme_set_", m_type), "_add(&s, items[i]);"));
+    _meme_list_String_append(&out, "    }");
+    _meme_list_String_append(&out, "    return s;");
     _meme_list_String_append(&out, "}");
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("static inline void _meme_set_", m_type), "_remove(meme_set_"), m_type), "* s, "), c_elem), " val) {"));
     _meme_list_String_append(&out, _meme_str_concat(_meme_str_concat("    int64_t idx = _meme_set_", m_type), "_find(s, val);"));
@@ -17765,6 +17992,45 @@ static ExprResult transpile_expr(Node expr, meme_list_VarSymbol symbols, meme_li
         (void)code_str;
         return (ExprResult){ .code = code_str, .inferred_type = _meme_str_concat(_meme_str_concat("List<", elem_t), ">"), .error = "", .error_line = 0LL };
     }
+    if ((strcmp(ekind, "set") == 0)) {
+        meme_list_String el_codes = _meme_list_String_new();
+        (void)el_codes;
+        const char* elem_t = "unknown";
+        (void)elem_t;
+        {
+            meme_list_Node _meme_col = _meme_list_Node_copy(_meme_list_Node_copy(expr.children));
+            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                Node c = Node_copy(_meme_col.data[_meme_idx]);
+                (void)c;
+                ExprResult c_res = transpile_expr(Node_copy(c), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)c_res;
+                if ((_meme_str_len(c_res.error) > 0LL)) {
+                    return c_res;
+                }
+                _meme_list_String_append(&el_codes, c_res.code);
+                if ((strcmp(elem_t, "unknown") == 0)) {
+                    elem_t = c_res.inferred_type;
+                }
+            }
+        }
+        if ((strcmp(elem_t, "unknown") == 0)) {
+            elem_t = "Int";
+        }
+        const char* m_el = mangle_type(elem_t);
+        (void)m_el;
+        const char* c_el = c_type(elem_t);
+        (void)c_el;
+        int64_t n_elems = ((int64_t)(el_codes).len);
+        (void)n_elems;
+        if ((n_elems == 0LL)) {
+            return (ExprResult){ .code = _meme_str_concat(_meme_str_concat("_meme_set_", m_el), "_new()"), .inferred_type = _meme_str_concat(_meme_str_concat("Set<", elem_t), ">"), .error = "", .error_line = 0LL };
+        }
+        const char* joined = join_comma(_meme_list_String_copy(el_codes));
+        (void)joined;
+        const char* code_str = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("_meme_set_", m_el), "_literal("), _meme_fmt_int(n_elems)), "LL, ("), c_el), "[]){ "), joined), " })");
+        (void)code_str;
+        return (ExprResult){ .code = code_str, .inferred_type = _meme_str_concat(_meme_str_concat("Set<", elem_t), ">"), .error = "", .error_line = 0LL };
+    }
     if ((strcmp(ekind, "record_init") == 0)) {
         const char* rec_name = expr.value;
         (void)rec_name;
@@ -18030,6 +18296,9 @@ static ExprResult transpile_expr(Node expr, meme_list_VarSymbol symbols, meme_li
         (void)lt;
         const char* rt = r_res.inferred_type;
         (void)rt;
+        if ((strcmp(op, "//") == 0)) {
+            return (ExprResult){ .code = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("_meme_int_div(", l_res.code), ", "), r_res.code), ")"), .inferred_type = "Int", .error = "", .error_line = 0LL };
+        }
         if ((strcmp(op, "/") == 0)) {
             if (((strcmp(lt, "Int") == 0) && (strcmp(rt, "Int") == 0))) {
                 return (ExprResult){ .code = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat("_meme_int_div(", l_res.code), ", "), r_res.code), ")"), .inferred_type = "Int", .error = "", .error_line = 0LL };
@@ -20044,7 +20313,7 @@ static meme_list_String collect_types_from_expr_typed(Node expr, meme_list_VarSy
     (void)out;
     const char* ekind = expr.kind;
     (void)ekind;
-    if ((((strcmp(ekind, "map") == 0) || (strcmp(ekind, "list") == 0)) || (strcmp(ekind, "optional") == 0))) {
+    if (((((strcmp(ekind, "map") == 0) || (strcmp(ekind, "set") == 0)) || (strcmp(ekind, "list") == 0)) || (strcmp(ekind, "optional") == 0))) {
         InferResult inf = infer_expr(Node_copy(expr), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
         (void)inf;
         if (((((strcmp(inf.inferred_type, "") != 0) && (strcmp(inf.inferred_type, "unknown") != 0)) && (strcmp(inf.inferred_type, "Optional<Void>") != 0)) && (strcmp(inf.inferred_type, "List<unknown>") != 0))) {

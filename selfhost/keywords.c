@@ -1243,6 +1243,7 @@ static inline meme_opt_List_String _meme_opt_List_String_copy(meme_opt_List_Stri
 static inline const char* _meme_fmt_opt_List_String(meme_opt_List_String opt);
 static inline bool _meme_opt_List_String_eq(meme_opt_List_String a, meme_opt_List_String b);
 static inline meme_set_String _meme_set_String_new(void);
+static inline meme_set_String _meme_set_String_literal(int64_t count, const char* const* items);
 static inline meme_set_String _meme_set_String_copy(meme_set_String s);
 static inline void _meme_set_String_add(meme_set_String* s, const char* val);
 static inline void _meme_set_String_remove(meme_set_String* s, const char* val);
@@ -2130,6 +2131,13 @@ static inline void _meme_set_String_add(meme_set_String* s, const char* val) {
     for (int64_t i = s->len; i > ins; --i) s->data[i] = s->data[i - 1];
     s->data[ins] = val;
     s->len++;
+}
+static inline meme_set_String _meme_set_String_literal(int64_t count, const char* const* items) {
+    meme_set_String s = _meme_set_String_new();
+    for (int64_t i = 0; i < count; ++i) {
+        _meme_set_String_add(&s, items[i]);
+    }
+    return s;
 }
 static inline void _meme_set_String_remove(meme_set_String* s, const char* val) {
     int64_t idx = _meme_set_String_find(s, val);

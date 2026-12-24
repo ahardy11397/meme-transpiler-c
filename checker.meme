@@ -242,6 +242,27 @@ function err_infer(t: String, line: Int, msg: String) -> InferResult:
     append TypeError(line=line, message=msg) to errs
     return InferResult(inferred_type=t, errors=errs)
 
+function extract_negative_int_literal(node: Node) -> Optional<Int>:
+    if node.kind == "int":
+        define iv: Int as integer value of node.value or else 0
+        if iv < 0:
+            return optional iv
+    if node.kind == "unary_op" and node.value == "-" and node.child is not nothing:
+        define inner: Node as value of node.child
+        if inner.kind == "int":
+            define iv: Int as integer value of inner.value or else 0
+            if iv > 0:
+                return optional (0 - iv)
+    return nothing
+
+function is_literal_zero_node(node: Node) -> Bool:
+    if node.kind == "int":
+        return (integer value of node.value or else 1) == 0
+    if node.kind == "float":
+        define fv: String as trim node.value
+        return fv == "0.0" or fv == "0" or fv == "0.00"
+    return false
+
 function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDef>, functions: List<FnDef>) -> InferResult:
     define ekind: String as expr.kind
     if ekind == "int":
@@ -302,6 +323,26 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                 if not types_compatible(v_t, vr.inferred_type) and vr.inferred_type != "unknown" and v_t != "unknown":
                     append TypeError(line=entry.line, message="map literal value expected " + v_t + ", got " + vr.inferred_type) to errs
         return InferResult(inferred_type=map_t, errors=errs)
+
+    if ekind == "set":
+        define num_elems: Int as length of expr.children
+        if num_elems == 0:
+            return err_infer("unknown", expr.line, "cannot infer type of empty literal {}; use empty Map<K, V> or empty Set<T>")
+        define errs: List<TypeError> as empty List<TypeError>
+        define first_res: InferResult as infer_expr(expr.children[0], symbols, records, functions)
+        for each e in first_res.errors:
+            append e to errs
+        define elem_t: String as first_res.inferred_type
+        if elem_t != "unknown":
+            if elem_t != "Int" and elem_t != "Float" and elem_t != "Bool" and elem_t != "String" and not has_record(records, elem_t):
+                append TypeError(line=expr.line, message="Set element type must be Int, Float, Bool, String, or record, got " + elem_t) to errs
+        for i from 1 to num_elems - 1:
+            define er: InferResult as infer_expr(expr.children[i], symbols, records, functions)
+            for each e in er.errors:
+                append e to errs
+            if not types_compatible(elem_t, er.inferred_type) and er.inferred_type != "unknown" and elem_t != "unknown":
+                append TypeError(line=expr.children[i].line, message="Set literal element type mismatch: expected " + elem_t + ", got " + er.inferred_type) to errs
+        return InferResult(inferred_type="Set<" + elem_t + ">", errors=errs)
 
     if ekind == "map_get_default":
         if expr.child is nothing or length of expr.children < 2:
@@ -420,6 +461,10 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
         if target_t starts with "List<":
             if idx_t != "Int" and idx_t != "unknown":
                 append TypeError(line=expr.line, message="list index must be Int, got " + idx_t) to errs
+            define neg_idx_opt: Optional<Int> as extract_negative_int_literal(expr.children[0])
+            if neg_idx_opt is not nothing:
+                define neg_v: Int as value of neg_idx_opt
+                append TypeError(line=expr.line, message="Negative list index (" + text of neg_v + ") is not allowed; use positive index length of list - " + text of (0 - neg_v) + " instead") to errs
             return InferResult(inferred_type=element_type_of(target_t), errors=errs)
         if target_t starts with "Map<":
             define k_t: String as map_key_type_of(target_t)
@@ -547,6 +592,10 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     append e to errs
                 if i_res.inferred_type != "Int" and i_res.inferred_type != "unknown":
                     append TypeError(line=expr.line, message="char at index must be Int, got " + i_res.inferred_type) to errs
+                define neg_ch_opt: Optional<Int> as extract_negative_int_literal(expr.children[0])
+                if neg_ch_opt is not nothing:
+                    define neg_cv: Int as value of neg_ch_opt
+                    append TypeError(line=expr.line, message="Negative string index (" + text of neg_cv + ") is not allowed; use positive index length of string - " + text of (0 - neg_cv) + " instead") to errs
                 if s_res.inferred_type != "String" and s_res.inferred_type != "unknown":
                     append TypeError(line=expr.line, message="char at target must be String, got " + s_res.inferred_type) to errs
             return InferResult(inferred_type="String", errors=errs)
@@ -566,6 +615,14 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     append TypeError(line=expr.line, message="slice target must be String, got " + s_res.inferred_type) to errs
                 if (f_res.inferred_type != "Int" and f_res.inferred_type != "unknown") or (t_res.inferred_type != "Int" and t_res.inferred_type != "unknown"):
                     append TypeError(line=expr.line, message="slice bounds must be Int") to errs
+                define neg_fs_opt: Optional<Int> as extract_negative_int_literal(expr.children[1])
+                if neg_fs_opt is not nothing:
+                    define neg_fv: Int as value of neg_fs_opt
+                    append TypeError(line=expr.line, message="Negative string slice index (" + text of neg_fv + ") is not allowed") to errs
+                define neg_ts_opt: Optional<Int> as extract_negative_int_literal(expr.children[2])
+                if neg_ts_opt is not nothing:
+                    define neg_tv: Int as value of neg_ts_opt
+                    append TypeError(line=expr.line, message="Negative string slice index (" + text of neg_tv + ") is not allowed") to errs
             return InferResult(inferred_type="String", errors=errs)
         if expr.value == "index_of":
             define errs: List<TypeError> as empty List<TypeError>
@@ -591,6 +648,10 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     append e to errs
                 if a_res.inferred_type != "Int" and a_res.inferred_type != "unknown":
                     append TypeError(line=expr.line, message="argument index must be Int, got " + a_res.inferred_type) to errs
+                define neg_arg_opt: Optional<Int> as extract_negative_int_literal(value of expr.child)
+                if neg_arg_opt is not nothing:
+                    define neg_av: Int as value of neg_arg_opt
+                    append TypeError(line=expr.line, message="Negative argument index (" + text of neg_av + ") is not allowed") to errs
             return InferResult(inferred_type="String", errors=errs)
         if expr.value == "trim":
             define errs: List<TypeError> as empty List<TypeError>
@@ -875,6 +936,14 @@ function infer_expr(expr: Node, symbols: List<VarSymbol>, records: List<RecordDe
             if left_t != "unknown" and right_t != "unknown":
                 append TypeError(line=expr.line, message="incompatible operand types for +: " + left_t + " and " + right_t) to errs
             return InferResult(inferred_type="unknown", errors=errs)
+        if (op == "/" or op == "//" or op == "%") and is_literal_zero_node(expr.children[1]):
+            append TypeError(line=expr.line, message="Division or modulo by literal zero (" + op + " 0)") to errs
+        if op == "//":
+            if left_t == "Int" and right_t == "Int":
+                return InferResult(inferred_type="Int", errors=errs)
+            if left_t != "unknown" and right_t != "unknown":
+                append TypeError(line=expr.line, message="incompatible operand types for //: " + left_t + " and " + right_t) to errs
+            return InferResult(inferred_type="Int", errors=errs)
         if op == "-" or op == "*" or op == "/":
             if left_t == "Int" and right_t == "Int":
                 return InferResult(inferred_type="Int", errors=errs)
@@ -1258,6 +1327,10 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
                     if base_t starts with "List<":
                         if idx_inf.inferred_type != "Int" and idx_inf.inferred_type != "unknown":
                             append TypeError(line=stmt.line, message="list index must be Int, got " + idx_inf.inferred_type) to errs
+                        define neg_si_opt: Optional<Int> as extract_negative_int_literal(idx_expr_res.node)
+                        if neg_si_opt is not nothing:
+                            define neg_sv: Int as value of neg_si_opt
+                            append TypeError(line=stmt.line, message="Negative list set index (" + text of neg_sv + ") is not allowed") to errs
                         define elem_t: String as element_type_of(base_t)
                         if not types_compatible(elem_t, val_t) and val_t != "unknown":
                             append TypeError(line=stmt.line, message="cannot assign " + val_t + " to element of " + base_t) to errs
@@ -1351,6 +1424,11 @@ function check_stmt(stmt: Node, symbols: List<VarSymbol>, records: List<RecordDe
             if tgt_t starts with "List<":
                 if stmt.child is not nothing and val_t != "Int" and val_t != "unknown":
                     append TypeError(line=stmt.line, message="list remove index must be Int, got " + val_t) to errs
+                if stmt.child is not nothing:
+                    define neg_rm_opt: Optional<Int> as extract_negative_int_literal(value of stmt.child)
+                    if neg_rm_opt is not nothing:
+                        define neg_rv: Int as value of neg_rm_opt
+                        append TypeError(line=stmt.line, message="Negative list remove index (" + text of neg_rv + ") is not allowed") to errs
             else if tgt_t starts with "Set<":
                 define elem_t: String as element_type_of(tgt_t)
                 if not types_compatible(elem_t, val_t) and val_t != "unknown":

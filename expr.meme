@@ -41,7 +41,7 @@ function is_unary_case_operand_next(tok: Token) -> Bool:
     define v: String as tok.value
     if v == ")" or v == "]" or v == "," or v == "." or v == "[" or v == ":":
         return false
-    if v == "+" or v == "-" or v == "*" or v == "/" or v == "%":
+    if v == "+" or v == "-" or v == "*" or v == "/" or v == "//" or v == "%":
         return false
     if v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">=":
         return false
@@ -148,7 +148,7 @@ function scan_stop_tok_end(tokens: List<Token>, start_pos: Int, end_pos: Int, pa
                 return scan_k
             if stop_arith and scan_k > start_pos and tokens[scan_k].kind != "string":
                 define kv: String as tokens[scan_k].value
-                if kv == "+" or kv == "-" or kv == "*" or kv == "/" or kv == "%":
+                if kv == "+" or kv == "-" or kv == "*" or kv == "/" or kv == "//" or kv == "%":
                     return scan_k
             set scan_k to scan_k + 1
     return end_pos
@@ -291,6 +291,8 @@ function parse_map_entries(tokens: List<Token>, start_pos: Int, end_pos: Int, li
     if cur_start < end_pos:
         append cur_start to spans_start
         append end_pos to spans_end
+    define is_map: Bool as false
+    define is_set: Bool as false
     for si from 0 to length of spans_start - 1:
         define es: Int as spans_start[si]
         define ee: Int as spans_end[si]
@@ -321,14 +323,27 @@ function parse_map_entries(tokens: List<Token>, start_pos: Int, end_pos: Int, li
                 else if kv == ":" and ep == 0 and eb == 0 and ec == 0 and ea == 0:
                     set colon_pos to k
                     break
-        if colon_pos == -1 or colon_pos == es or colon_pos + 1 >= ee:
-            return ParseExprResult(node=make_opaque(tokens_to_string(tokens, start_pos, end_pos), line_num), next_pos=end_pos, has_error=true)
-        define k_res: ParseExprResult as parse_expr(tokens, es, colon_pos)
-        define v_res: ParseExprResult as parse_expr(tokens, colon_pos + 1, ee)
-        define kv_list: List<Node> as empty List<Node>
-        append k_res.node to kv_list
-        append v_res.node to kv_list
-        append make_block("map_entry", "", tokens[es].line, kv_list) to entries
+        if si == 0:
+            if colon_pos != -1:
+                set is_map to true
+            else:
+                set is_set to true
+        if is_map:
+            if colon_pos == -1 or colon_pos == es or colon_pos + 1 >= ee:
+                return ParseExprResult(node=make_opaque(tokens_to_string(tokens, start_pos, end_pos), line_num), next_pos=end_pos, has_error=true)
+            define k_res: ParseExprResult as parse_expr(tokens, es, colon_pos)
+            define v_res: ParseExprResult as parse_expr(tokens, colon_pos + 1, ee)
+            define kv_list: List<Node> as empty List<Node>
+            append k_res.node to kv_list
+            append v_res.node to kv_list
+            append make_block("map_entry", "", tokens[es].line, kv_list) to entries
+        else:
+            if colon_pos != -1:
+                return ParseExprResult(node=make_opaque(tokens_to_string(tokens, start_pos, end_pos), line_num), next_pos=end_pos, has_error=true)
+            define el_res: ParseExprResult as parse_expr(tokens, es, ee)
+            append el_res.node to entries
+    if is_set:
+        return ParseExprResult(node=make_block("set", "", line_num, entries), next_pos=end_pos, has_error=false)
     return ParseExprResult(node=make_block("map", "", line_num, entries), next_pos=end_pos, has_error=false)
 
 function find_matching_paren(tokens: List<Token>, open_pos: Int, end_pos: Int) -> Int:
@@ -1144,7 +1159,7 @@ function parse_expr(tokens: List<Token>, pos: Int, end_pos: Int) -> ParseExprRes
                     set op_str to tok.value
                     set op_prec to 4
                     set op_len to 1
-                else if tok.value == "*" or tok.value == "/" or tok.value == "%":
+                else if tok.value == "*" or tok.value == "/" or tok.value == "//" or tok.value == "%":
                     set op_str to tok.value
                     set op_prec to 5
                     set op_len to 1

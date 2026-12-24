@@ -117,7 +117,7 @@ function tokenize(source: String) -> List<Token>:
                 define is_two as false
                 if i + 1 < n:
                     define two as slice src_line from i to i + 2
-                    if two == "==" or two == "!=" or two == ">=" or two == "<=" or two == "->":
+                    if two == "==" or two == "!=" or two == ">=" or two == "<=" or two == "->" or two == "//":
                         append Token(kind="operator", value=two, line=line, col=col) to tokens
                         set col to col + 2
                         set i to i + 2
