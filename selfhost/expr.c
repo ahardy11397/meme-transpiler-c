@@ -3783,6 +3783,9 @@ static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t 
     if ((((strcmp(u_tok.value, "float") == 0) && ((cur_pos + 1LL) < end_pos)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "from") == 0)))) {
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "float_of", .next_pos = (cur_pos + 2LL) };
     }
+    if ((((strcmp(u_tok.value, "int") == 0) && ((cur_pos + 1LL) < end_pos)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "from") == 0)))) {
+        return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "int_of", .next_pos = (cur_pos + 2LL) };
+    }
     return (UnaryPrefixStep){ .matched = false, .kind = "", .val = "", .next_pos = cur_pos };
 }
 
@@ -4488,6 +4491,10 @@ static ParseExprResult parse_primary_or_prefix(meme_list_Token tokens, int64_t c
         handled = true;
     } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "terminal") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "size") == 0))) {
         prim_node = make_leaf("builtin", "terminal_size", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
+    } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "math") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "pi") == 0))) {
+        prim_node = make_leaf("builtin", "math_pi", tok.line);
         next_pos = (cur_pos + 2LL);
         handled = true;
     } else if ((((strcmp(tok.value, "argument") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "count") == 0))) {

@@ -5023,6 +5023,7 @@ static ParseStmtListResult parse_statements(meme_list_Line, int64_t, int64_t, in
 static meme_opt_Node parse_source(const char*);
 static meme_opt_Node parse_file(const char*);
 static bool is_builtin_record_name(const char*);
+static bool is_math_builtin_name(const char*);
 static meme_list_RecordDef builtin_record_defs(void);
 static bool is_base_type(const char*);
 static bool is_numeric(const char*);
@@ -5787,6 +5788,9 @@ static UnaryPrefixStep try_consume_unary_prefix(meme_list_Token tokens, int64_t 
     if ((((strcmp(u_tok.value, "float") == 0) && ((cur_pos + 1LL) < end_pos)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "from") == 0)))) {
         return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "float_of", .next_pos = (cur_pos + 2LL) };
     }
+    if ((((strcmp(u_tok.value, "int") == 0) && ((cur_pos + 1LL) < end_pos)) && ((strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "of") == 0) || (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "from") == 0)))) {
+        return (UnaryPrefixStep){ .matched = true, .kind = "builtin", .val = "int_of", .next_pos = (cur_pos + 2LL) };
+    }
     return (UnaryPrefixStep){ .matched = false, .kind = "", .val = "", .next_pos = cur_pos };
 }
 
@@ -6492,6 +6496,10 @@ static ParseExprResult parse_primary_or_prefix(meme_list_Token tokens, int64_t c
         handled = true;
     } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "terminal") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "size") == 0))) {
         prim_node = make_leaf("builtin", "terminal_size", tok.line);
+        next_pos = (cur_pos + 2LL);
+        handled = true;
+    } else if ((((((strcmp(tok.kind, "string") != 0) && (strcmp(tok.value, "math") == 0)) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).kind, "string") != 0)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "pi") == 0))) {
+        prim_node = make_leaf("builtin", "math_pi", tok.line);
         next_pos = (cur_pos + 2LL);
         handled = true;
     } else if ((((strcmp(tok.value, "argument") == 0) && ((cur_pos + 1LL) < end_pos)) && (strcmp(_meme_list_Token_get(tokens, (cur_pos + 1LL)).value, "count") == 0))) {
@@ -8592,6 +8600,23 @@ static bool is_builtin_record_name(const char* name) {
     return false;
 }
 
+static bool is_math_builtin_name(const char* name) {
+    (void)name;
+    if (((((strcmp(name, "abs") == 0) || (strcmp(name, "min") == 0)) || (strcmp(name, "max") == 0)) || (strcmp(name, "clamp") == 0))) {
+        return true;
+    }
+    if ((((strcmp(name, "floor") == 0) || (strcmp(name, "ceil") == 0)) || (strcmp(name, "round") == 0))) {
+        return true;
+    }
+    if (((((strcmp(name, "sqrt") == 0) || (strcmp(name, "pow") == 0)) || (strcmp(name, "exp") == 0)) || (strcmp(name, "log") == 0))) {
+        return true;
+    }
+    if ((((((strcmp(name, "tanh") == 0) || (strcmp(name, "sin") == 0)) || (strcmp(name, "cos") == 0)) || (strcmp(name, "atan2") == 0)) || (strcmp(name, "hypot") == 0))) {
+        return true;
+    }
+    return false;
+}
+
 static meme_list_RecordDef builtin_record_defs(void) {
     meme_list_RecordDef out = _meme_list_RecordDef_new();
     (void)out;
@@ -9422,6 +9447,118 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
     if ((strcmp(ekind, "call") == 0)) {
         const char* fn_name = expr.value;
         (void)fn_name;
+        if (is_math_builtin_name(fn_name)) {
+            int64_t num_args = ((int64_t)(_meme_list_Node_copy(expr.children)).len);
+            (void)num_args;
+            meme_list_TypeError m_errs = _meme_list_TypeError_new();
+            (void)m_errs;
+            if (((((strcmp(fn_name, "abs") == 0) || (strcmp(fn_name, "min") == 0)) || (strcmp(fn_name, "max") == 0)) || (strcmp(fn_name, "clamp") == 0))) {
+                int64_t exp_argc = 1LL;
+                (void)exp_argc;
+                if (((strcmp(fn_name, "min") == 0) || (strcmp(fn_name, "max") == 0))) {
+                    exp_argc = 2LL;
+                } else if ((strcmp(fn_name, "clamp") == 0)) {
+                    exp_argc = 3LL;
+                }
+                if ((num_args != exp_argc)) {
+                    _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(fn_name, " expects "), _meme_fmt_int(exp_argc)), " argument(s), got "), _meme_fmt_int(num_args)) });
+                    return (InferResult){ .inferred_type = "unknown", .errors = _meme_list_TypeError_copy(m_errs) };
+                }
+                const char* first_t = "unknown";
+                (void)first_t;
+                {
+                    int64_t _start = 0LL;
+                    int64_t _end = (num_args - 1LL);
+                    for (int64_t i = _start; i <= _end; ++i) {
+                        (void)i;
+                        InferResult arg_res = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), i), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                        (void)arg_res;
+                        {
+                            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(arg_res.errors));
+                            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                                (void)e;
+                                _meme_list_TypeError_append(&m_errs, e);
+                            }
+                        }
+                        if ((i == 0LL)) {
+                            first_t = arg_res.inferred_type;
+                            if (((!is_numeric(first_t)) && (strcmp(first_t, "unknown") != 0))) {
+                                _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " requires Int or Float arguments, got "), first_t) });
+                            }
+                        } else if ((((strcmp(arg_res.inferred_type, first_t) != 0) && (strcmp(first_t, "unknown") != 0)) && (strcmp(arg_res.inferred_type, "unknown") != 0))) {
+                            _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(fn_name, " argument "), _meme_fmt_int((i + 1LL))), " must match type "), first_t), ", got "), arg_res.inferred_type) });
+                        }
+                    }
+                }
+                return (InferResult){ .inferred_type = first_t, .errors = _meme_list_TypeError_copy(m_errs) };
+            }
+            if ((((strcmp(fn_name, "floor") == 0) || (strcmp(fn_name, "ceil") == 0)) || (strcmp(fn_name, "round") == 0))) {
+                if ((num_args != 1LL)) {
+                    _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " expects 1 argument(s), got "), _meme_fmt_int(num_args)) });
+                    return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(m_errs) };
+                }
+                InferResult a0_res = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)a0_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(a0_res.errors));
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                        (void)e;
+                        _meme_list_TypeError_append(&m_errs, e);
+                    }
+                }
+                if (((strcmp(a0_res.inferred_type, "Float") != 0) && (strcmp(a0_res.inferred_type, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " requires Float argument, got "), a0_res.inferred_type) });
+                }
+                return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(m_errs) };
+            }
+            if ((((strcmp(fn_name, "pow") == 0) || (strcmp(fn_name, "atan2") == 0)) || (strcmp(fn_name, "hypot") == 0))) {
+                if ((num_args != 2LL)) {
+                    _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " expects 2 argument(s), got "), _meme_fmt_int(num_args)) });
+                    return (InferResult){ .inferred_type = "Float", .errors = _meme_list_TypeError_copy(m_errs) };
+                }
+                {
+                    int64_t _start = 0LL;
+                    int64_t _end = 1LL;
+                    for (int64_t i = _start; i <= _end; ++i) {
+                        (void)i;
+                        InferResult ai_res = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), i), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                        (void)ai_res;
+                        {
+                            meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(ai_res.errors));
+                            for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                                TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                                (void)e;
+                                _meme_list_TypeError_append(&m_errs, e);
+                            }
+                        }
+                        if (((strcmp(ai_res.inferred_type, "Float") != 0) && (strcmp(ai_res.inferred_type, "unknown") != 0))) {
+                            _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(_meme_str_concat(_meme_str_concat(fn_name, " argument "), _meme_fmt_int((i + 1LL))), " requires Float, got "), ai_res.inferred_type) });
+                        }
+                    }
+                }
+                return (InferResult){ .inferred_type = "Float", .errors = _meme_list_TypeError_copy(m_errs) };
+            }
+            if ((num_args != 1LL)) {
+                _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " expects 1 argument(s), got "), _meme_fmt_int(num_args)) });
+                return (InferResult){ .inferred_type = "Float", .errors = _meme_list_TypeError_copy(m_errs) };
+            }
+            InferResult t0_res = infer_expr(_meme_list_Node_get(_meme_list_Node_copy(expr.children), 0LL), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+            (void)t0_res;
+            {
+                meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(t0_res.errors));
+                for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                    TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                    (void)e;
+                    _meme_list_TypeError_append(&m_errs, e);
+                }
+            }
+            if (((strcmp(t0_res.inferred_type, "Float") != 0) && (strcmp(t0_res.inferred_type, "unknown") != 0))) {
+                _meme_list_TypeError_append(&m_errs, (TypeError){ .line = expr.line, .message = _meme_str_concat(_meme_str_concat(fn_name, " requires Float argument, got "), t0_res.inferred_type) });
+            }
+            return (InferResult){ .inferred_type = "Float", .errors = _meme_list_TypeError_copy(m_errs) };
+        }
         meme_opt_FnDef fn_opt = find_function(_meme_list_FnDef_copy(functions), fn_name);
         (void)fn_opt;
         if ((!(fn_opt).present)) {
@@ -9932,6 +10069,31 @@ static InferResult infer_expr(Node expr, meme_list_VarSymbol symbols, meme_list_
                 }
             }
             return (InferResult){ .inferred_type = "Float", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "int_of") == 0)) {
+            meme_list_TypeError errs = _meme_list_TypeError_new();
+            (void)errs;
+            if (((_meme_opt_Node_copy(expr.child)).present)) {
+                InferResult t_res = infer_expr(_meme_opt_Node_unwrap(_meme_opt_Node_copy(expr.child)), _meme_list_VarSymbol_copy(symbols), _meme_list_RecordDef_copy(records), _meme_list_FnDef_copy(functions));
+                (void)t_res;
+                {
+                    meme_list_TypeError _meme_col = _meme_list_TypeError_copy(_meme_list_TypeError_copy(t_res.errors));
+                    for (int64_t _meme_idx = 0; _meme_idx < _meme_col.len; ++_meme_idx) {
+                        TypeError e = TypeError_copy(_meme_col.data[_meme_idx]);
+                        (void)e;
+                        _meme_list_TypeError_append(&errs, e);
+                    }
+                }
+                const char* t = t_res.inferred_type;
+                (void)t;
+                if (((strcmp(t, "Float") != 0) && (strcmp(t, "unknown") != 0))) {
+                    _meme_list_TypeError_append(&errs, (TypeError){ .line = expr.line, .message = _meme_str_concat("int of requires Float operand, got ", t) });
+                }
+            }
+            return (InferResult){ .inferred_type = "Int", .errors = _meme_list_TypeError_copy(errs) };
+        }
+        if ((strcmp(expr.value, "math_pi") == 0)) {
+            return ok_infer("Float");
         }
         if ((strcmp(expr.value, "split") == 0)) {
             meme_list_TypeError errs = _meme_list_TypeError_new();
@@ -12751,6 +12913,9 @@ static ScopedVerifyResult check_file_ast_scoped(Node root, const char* path, mem
                 }
                 if ((strcmp(fn_name, "main") == 0)) {
                     _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = "do not define main() -- Memelang programs are top-level statements" });
+                }
+                if (is_math_builtin_name(fn_name)) {
+                    _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("cannot redefine built-in math function: ", fn_name) });
                 }
                 if (has_function(_meme_list_FnDef_copy(functions), fn_name)) {
                     _meme_list_TypeError_append(&all_errors, (TypeError){ .line = stmt.line, .message = _meme_str_concat("duplicate function ", fn_name) });

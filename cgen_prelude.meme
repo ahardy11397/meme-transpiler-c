@@ -2334,3 +2334,81 @@ function get_c_terminal_helpers(use_raw_mode: Bool, use_terminal_size: Bool, use
         append "}" to lines
         append "" to lines
     return lines
+
+function get_c_math_helpers() -> List<String>:
+    define lines: List<String> as empty List<String>
+    append "static inline int64_t _meme_check_i64(double r, const char* name) {" to lines
+    append "    if (!isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) {" to lines
+    append "        printf(\"Error: %s requires finite value in Int range\\n\", name);" to lines
+    append "        exit(1);" to lines
+    append "    }" to lines
+    append "    return (int64_t)r;" to lines
+    append "}" to lines
+    append "static inline int64_t _meme_int_of(double x) { return _meme_check_i64(x, \"int of\"); }" to lines
+    append "static inline int64_t _meme_floor(double x) { return _meme_check_i64(floor(x), \"floor\"); }" to lines
+    append "static inline int64_t _meme_ceil(double x) { return _meme_check_i64(ceil(x), \"ceil\"); }" to lines
+    append "static inline int64_t _meme_round(double x) { return _meme_check_i64(round(x), \"round\"); }" to lines
+    append "static inline int64_t _meme_abs_int(int64_t x) {" to lines
+    append "    if (x == INT64_MIN) { printf(\"Error: integer overflow in abs\\n\"); exit(1); }" to lines
+    append "    return x < 0 ? -x : x;" to lines
+    append "}" to lines
+    append "static inline int64_t _meme_min_int(int64_t a, int64_t b) { return a < b ? a : b; }" to lines
+    append "static inline int64_t _meme_max_int(int64_t a, int64_t b) { return a > b ? a : b; }" to lines
+    append "static inline double _meme_min_float(double a, double b) {" to lines
+    append "    if (isnan(a)) return a;" to lines
+    append "    if (isnan(b)) return b;" to lines
+    append "    if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;" to lines
+    append "    return a < b ? a : b;" to lines
+    append "}" to lines
+    append "static inline double _meme_max_float(double a, double b) {" to lines
+    append "    if (isnan(a)) return a;" to lines
+    append "    if (isnan(b)) return b;" to lines
+    append "    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;" to lines
+    append "    return a > b ? a : b;" to lines
+    append "}" to lines
+    append "static inline double _meme_abs_float(double x) { return fabs(x); }" to lines
+    append "static inline double _meme_tanh(double x) { return tanh(x); }" to lines
+    append "static inline double _meme_sin(double x) { return sin(x); }" to lines
+    append "static inline double _meme_cos(double x) { return cos(x); }" to lines
+    append "static inline double _meme_atan2(double y, double x) { return atan2(y, x); }" to lines
+    append "static inline int64_t _meme_clamp_int(int64_t x, int64_t lo, int64_t hi) {" to lines
+    append "    if (lo > hi) { printf(\"Error: clamp requires low <= high\\n\"); exit(1); }" to lines
+    append "    if (x < lo) return lo;" to lines
+    append "    if (x > hi) return hi;" to lines
+    append "    return x;" to lines
+    append "}" to lines
+    append "static inline double _meme_clamp_float(double x, double lo, double hi) {" to lines
+    append "    if (isnan(lo) || isnan(hi) || lo > hi) { printf(\"Error: clamp requires low <= high\\n\"); exit(1); }" to lines
+    append "    if (x < lo) return lo;" to lines
+    append "    if (x > hi) return hi;" to lines
+    append "    return x;" to lines
+    append "}" to lines
+    append "static inline double _meme_sqrt(double x) {" to lines
+    append "    if (isnan(x) || x < 0.0) { printf(\"Error: sqrt requires non-negative value\\n\"); exit(1); }" to lines
+    append "    return sqrt(x);" to lines
+    append "}" to lines
+    append "static inline double _meme_log(double x) {" to lines
+    append "    if (isnan(x) || x <= 0.0) { printf(\"Error: log requires positive value\\n\"); exit(1); }" to lines
+    append "    return log(x);" to lines
+    append "}" to lines
+    append "static inline double _meme_pow(double a, double b) {" to lines
+    append "    if (isnan(a) || isnan(b) || (a == 0.0 && b < 0.0) || (a < 0.0 && (isinf(b) || floor(b) != b))) {" to lines
+    append "        printf(\"Error: pow domain or range error\\n\"); exit(1);" to lines
+    append "    }" to lines
+    append "    double r = pow(a, b);" to lines
+    append "    if (!isfinite(r)) { printf(\"Error: pow domain or range error\\n\"); exit(1); }" to lines
+    append "    return r;" to lines
+    append "}" to lines
+    append "static inline double _meme_exp(double x) {" to lines
+    append "    if (isnan(x)) { printf(\"Error: exp overflow or domain error\\n\"); exit(1); }" to lines
+    append "    double r = exp(x);" to lines
+    append "    if (!isfinite(r)) { printf(\"Error: exp overflow or domain error\\n\"); exit(1); }" to lines
+    append "    return r;" to lines
+    append "}" to lines
+    append "static inline double _meme_hypot(double a, double b) {" to lines
+    append "    double r = hypot(a, b);" to lines
+    append "    if (!isfinite(r)) { printf(\"Error: hypot overflow\\n\"); exit(1); }" to lines
+    append "    return r;" to lines
+    append "}" to lines
+    append "" to lines
+    return lines

@@ -1009,6 +1009,44 @@ else
 fi
 
 echo ""
+echo "=== Wave S3A: Core & Transcendental Math Builtins ==="
+run_oracle_case "wave_s3a_math" "$UMBRELLA_DIR/examples/advanced/545_math_builtins.meme"
+
+cat > "$TMP_DIR/s3a_neg_redef.meme" <<'EOF'
+function sqrt(x: Float) -> Float:
+    return x
+EOF
+run_negative_check_case "wave_s3a_redef_sqrt" "$TMP_DIR/s3a_neg_redef.meme"
+
+cat > "$TMP_DIR/s3a_neg_mix.meme" <<'EOF'
+define x: Int as min(1, 2.0)
+EOF
+run_negative_check_case "wave_s3a_mix_min" "$TMP_DIR/s3a_neg_mix.meme"
+
+for case_spec in \
+    "sqrt_neg|print sqrt(-1.0)|Error: sqrt requires non-negative value" \
+    "log_zero|print log(0.0)|Error: log requires positive value" \
+    "clamp_bad|print clamp(5, 10, 1)|Error: clamp requires low <= high"
+do
+    IFS='|' read -r cname csrc cmsg <<< "$case_spec"
+    echo -n "Running native math domain error: wave_s3a_${cname} ... "
+    printf '%s\n' "$csrc" > "$TMP_DIR/s3a_${cname}.meme"
+    "$TRANSPILER_BIN" transpile "$TMP_DIR/s3a_${cname}.meme" -o "$TMP_DIR/s3a_${cname}.c"
+    gcc -std=c11 -O2 "$TMP_DIR/s3a_${cname}.c" -lm -o "$TMP_DIR/s3a_${cname}_bin"
+    set +e
+    err_out="$("$TMP_DIR/s3a_${cname}_bin" 2>&1)"
+    err_rc=$?
+    set -e
+    if [ "$err_rc" -eq 1 ] && echo "$err_out" | grep -qF "$cmsg"; then
+        echo "PASS"
+        passed=$((passed + 1))
+    else
+        echo "FAILED (rc=$err_rc out='$err_out')"
+        failed=$((failed + 1))
+    fi
+done
+
+echo ""
 echo "=== Summary ==="
 echo "Total passed: $passed"
 echo "Total failed: $failed"

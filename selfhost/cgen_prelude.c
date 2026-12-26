@@ -2415,6 +2415,7 @@ static meme_list_String get_c_json_parser_helpers(void);
 static meme_list_String get_c_json_writer_helpers(void);
 static meme_list_String get_c_process_helpers(bool, bool, bool, bool, bool, bool, bool);
 static meme_list_String get_c_terminal_helpers(bool, bool, bool, bool);
+static meme_list_String get_c_math_helpers(void);
 static meme_list_String get_c_headers(bool use_process, bool use_poll, bool use_termios) {
     (void)use_process;
     (void)use_poll;
@@ -4799,6 +4800,71 @@ static meme_list_String get_c_terminal_helpers(bool use_raw_mode, bool use_termi
         _meme_list_String_append(&lines, "}");
         _meme_list_String_append(&lines, "");
     }
+    return lines;
+}
+
+static meme_list_String get_c_math_helpers(void) {
+    meme_list_String lines = _meme_list_String_new();
+    (void)lines;
+    _meme_list_String_append(&lines, "static inline int64_t _meme_check_i64(double r, const char* name) {");
+    _meme_list_String_append(&lines, "    if (!isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: %s requires finite value in Int range\\n\", name);");
+    _meme_list_String_append(&lines, "        exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    return (int64_t)r;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_int_of(double x) { return _meme_check_i64(x, \"int of\"); }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_floor(double x) { return _meme_check_i64(floor(x), \"floor\"); }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_ceil(double x) { return _meme_check_i64(ceil(x), \"ceil\"); }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_round(double x) { return _meme_check_i64(round(x), \"round\"); }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_abs_int(int64_t x) {");
+    _meme_list_String_append(&lines, "    if (x == INT64_MIN) { printf(\"Error: integer overflow in abs\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return x < 0 ? -x : x;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_min_int(int64_t a, int64_t b) { return a < b ? a : b; }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_max_int(int64_t a, int64_t b) { return a > b ? a : b; }");
+    _meme_list_String_append(&lines, "static inline double _meme_min_float(double a, double b) { return fmin(a, b); }");
+    _meme_list_String_append(&lines, "static inline double _meme_max_float(double a, double b) { return fmax(a, b); }");
+    _meme_list_String_append(&lines, "static inline int64_t _meme_clamp_int(int64_t x, int64_t lo, int64_t hi) {");
+    _meme_list_String_append(&lines, "    if (lo > hi) { printf(\"Error: clamp requires low <= high\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    if (x < lo) return lo;");
+    _meme_list_String_append(&lines, "    if (x > hi) return hi;");
+    _meme_list_String_append(&lines, "    return x;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_clamp_float(double x, double lo, double hi) {");
+    _meme_list_String_append(&lines, "    if (isnan(lo) || isnan(hi) || lo > hi) { printf(\"Error: clamp requires low <= high\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    if (x < lo) return lo;");
+    _meme_list_String_append(&lines, "    if (x > hi) return hi;");
+    _meme_list_String_append(&lines, "    return x;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_sqrt(double x) {");
+    _meme_list_String_append(&lines, "    if (isnan(x) || x < 0.0) { printf(\"Error: sqrt requires non-negative value\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return sqrt(x);");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_log(double x) {");
+    _meme_list_String_append(&lines, "    if (isnan(x) || x <= 0.0) { printf(\"Error: log requires positive value\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return log(x);");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_pow(double a, double b) {");
+    _meme_list_String_append(&lines, "    if (isnan(a) || isnan(b) || (a == 0.0 && b < 0.0) || (a < 0.0 && (isinf(b) || floor(b) != b))) {");
+    _meme_list_String_append(&lines, "        printf(\"Error: pow domain or range error\\n\"); exit(1);");
+    _meme_list_String_append(&lines, "    }");
+    _meme_list_String_append(&lines, "    double r = pow(a, b);");
+    _meme_list_String_append(&lines, "    if (!isfinite(r)) { printf(\"Error: pow domain or range error\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return r;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_exp(double x) {");
+    _meme_list_String_append(&lines, "    if (isnan(x)) { printf(\"Error: exp overflow or domain error\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    double r = exp(x);");
+    _meme_list_String_append(&lines, "    if (!isfinite(r)) { printf(\"Error: exp overflow or domain error\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return r;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "static inline double _meme_hypot(double a, double b) {");
+    _meme_list_String_append(&lines, "    double r = hypot(a, b);");
+    _meme_list_String_append(&lines, "    if (!isfinite(r)) { printf(\"Error: hypot overflow\\n\"); exit(1); }");
+    _meme_list_String_append(&lines, "    return r;");
+    _meme_list_String_append(&lines, "}");
+    _meme_list_String_append(&lines, "");
     return lines;
 }
 

@@ -58,6 +58,7 @@ record ProcessUsage:
     uses_terminal_size: Bool
     uses_read_key: Bool
     uses_sleep_ms: Bool
+    uses_math_helpers: Bool
 
 function collect_modules_step(mod_path: String, pre_root: Optional<Node>, col: ModuleCollector, depth: Int) -> ModuleCollector:
     if length of string col.error > 0:
@@ -125,6 +126,10 @@ function is_c_keyword(name: String) -> Bool:
     if name == "stat" or name == "time" or name == "index" or name == "link" or name == "unlink" or name == "signal":
         return true
     if name == "printf" or name == "puts" or name == "strlen" or name == "strcmp":
+        return true
+    if name == "fabs" or name == "copysign" or name == "isnan" or name == "isinf" or name == "isfinite" or name == "signbit":
+        return true
+    if is_math_builtin_name(name):
         return true
     return false
 
@@ -1704,6 +1709,44 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
 
     if ekind == "call":
         define fn_name: String as expr.value
+        if is_math_builtin_name(fn_name):
+            define m_codes: List<String> as empty List<String>
+            define m_types: List<String> as empty List<String>
+            for each a in expr.children:
+                define a_res: ExprResult as transpile_expr(a, symbols, records, functions)
+                if length of string a_res.error > 0:
+                    return a_res
+                append a_res.code to m_codes
+                append a_res.inferred_type to m_types
+            define t0: String as "Float"
+            if length of m_types > 0:
+                set t0 to m_types[0]
+            if fn_name == "abs" and length of m_codes == 1:
+                if t0 == "Int":
+                    return ExprResult(code="_meme_abs_int(" + m_codes[0] + ")", inferred_type="Int", error="", error_line=0)
+                return ExprResult(code="_meme_abs_float(" + m_codes[0] + ")", inferred_type="Float", error="", error_line=0)
+            if (fn_name == "min" or fn_name == "max") and length of m_codes == 2:
+                define sfx: String as "float"
+                define ret_mm: String as "Float"
+                if t0 == "Int":
+                    set sfx to "int"
+                    set ret_mm to "Int"
+                return ExprResult(code="_meme_" + fn_name + "_" + sfx + "(" + m_codes[0] + ", " + m_codes[1] + ")", inferred_type=ret_mm, error="", error_line=0)
+            if fn_name == "clamp" and length of m_codes == 3:
+                define sfx: String as "float"
+                define ret_cl: String as "Float"
+                if t0 == "Int":
+                    set sfx to "int"
+                    set ret_cl to "Int"
+                return ExprResult(code="_meme_clamp_" + sfx + "(" + m_codes[0] + ", " + m_codes[1] + ", " + m_codes[2] + ")", inferred_type=ret_cl, error="", error_line=0)
+            if (fn_name == "floor" or fn_name == "ceil" or fn_name == "round" or fn_name == "sqrt" or fn_name == "log" or fn_name == "exp" or fn_name == "tanh" or fn_name == "sin" or fn_name == "cos") and length of m_codes == 1:
+                define ret_u: String as "Float"
+                if fn_name == "floor" or fn_name == "ceil" or fn_name == "round":
+                    set ret_u to "Int"
+                return ExprResult(code="_meme_" + fn_name + "(" + m_codes[0] + ")", inferred_type=ret_u, error="", error_line=0)
+            if (fn_name == "pow" or fn_name == "hypot" or fn_name == "atan2") and length of m_codes == 2:
+                return ExprResult(code="_meme_" + fn_name + "(" + m_codes[0] + ", " + m_codes[1] + ")", inferred_type="Float", error="", error_line=0)
+            return ExprResult(code="", inferred_type="unknown", error="invalid math builtin call: " + fn_name, error_line=expr.line)
         define arg_codes: List<String> as empty List<String>
         define fn_opt: Optional<FnDef> as find_function(functions, fn_name)
         define num_params: Int as 0
@@ -2073,6 +2116,15 @@ function transpile_expr(expr: Node, symbols: List<VarSymbol>, records: List<Reco
             if length of string t_res.error > 0:
                 return t_res
             return ExprResult(code="((double)(" + t_res.code + "))", inferred_type="Float", error="", error_line=0)
+        if bname == "int_of":
+            if expr.child is nothing:
+                return ExprResult(code="0LL", inferred_type="Int", error="", error_line=0)
+            define t_res: ExprResult as transpile_expr(value of expr.child, symbols, records, functions)
+            if length of string t_res.error > 0:
+                return t_res
+            return ExprResult(code="_meme_int_of(" + t_res.code + ")", inferred_type="Int", error="", error_line=0)
+        if bname == "math_pi":
+            return ExprResult(code="3.14159265358979323846", inferred_type="Float", error="", error_line=0)
         if bname == "split":
             if length of expr.children < 2:
                 return ExprResult(code="_meme_list_String_new()", inferred_type="List<String>", error="", error_line=0)
@@ -3431,6 +3483,7 @@ function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
     define u_ts: Bool as u.uses_terminal_size
     define u_rk: Bool as u.uses_read_key
     define u_slp: Bool as u.uses_sleep_ms
+    define u_math: Bool as u.uses_math_helpers
     define nkind: String as node.kind
     if nkind == "type":
         if not has_pr and type_mentions_name(node.value, "ProcessResult"):
@@ -3480,6 +3533,8 @@ function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
             set u_ts to true
         else if node.value == "read_key":
             set u_rk to true
+        else if node.value == "int_of":
+            set u_math to true
         else if node.value == "read_line_opt":
             set u_rl to true
         else if node.value starts with "read ":
@@ -3496,7 +3551,9 @@ function scan_node_process_usage(node: Node, u: ProcessUsage) -> ProcessUsage:
         set u_raw to true
     else if nkind == "sleep_ms":
         set u_slp to true
-    define cur: ProcessUsage as ProcessUsage(has_process_result=has_pr, uses_run_cmd=u_cmd, uses_run_inter=u_inter, uses_cur_dir=u_cur, uses_chg_dir=u_chg, uses_set_env=u_env, uses_rl_opt=u_rl, uses_input=u_inp, has_terminal_size=has_ts, uses_raw_mode=u_raw, uses_terminal_size=u_ts, uses_read_key=u_rk, uses_sleep_ms=u_slp)
+    else if nkind == "call" and is_math_builtin_name(node.value):
+        set u_math to true
+    define cur: ProcessUsage as ProcessUsage(has_process_result=has_pr, uses_run_cmd=u_cmd, uses_run_inter=u_inter, uses_cur_dir=u_cur, uses_chg_dir=u_chg, uses_set_env=u_env, uses_rl_opt=u_rl, uses_input=u_inp, has_terminal_size=has_ts, uses_raw_mode=u_raw, uses_terminal_size=u_ts, uses_read_key=u_rk, uses_sleep_ms=u_slp, uses_math_helpers=u_math)
     if node.child is not nothing:
         set cur to scan_node_process_usage(value of node.child, cur)
     for each ch in node.children:
@@ -3554,7 +3611,7 @@ function transpile_file_to_result(path: String) -> TranspileResult:
 
     define parsed_roots: List<Node> as full_col.roots
 
-    define p_usage: ProcessUsage as ProcessUsage(has_process_result=false, uses_run_cmd=false, uses_run_inter=false, uses_cur_dir=false, uses_chg_dir=false, uses_set_env=false, uses_rl_opt=false, uses_input=false, has_terminal_size=false, uses_raw_mode=false, uses_terminal_size=false, uses_read_key=false, uses_sleep_ms=false)
+    define p_usage: ProcessUsage as ProcessUsage(has_process_result=false, uses_run_cmd=false, uses_run_inter=false, uses_cur_dir=false, uses_chg_dir=false, uses_set_env=false, uses_rl_opt=false, uses_input=false, has_terminal_size=false, uses_raw_mode=false, uses_terminal_size=false, uses_read_key=false, uses_sleep_ms=false, uses_math_helpers=false)
     for each m_root in parsed_roots:
         set p_usage to scan_node_process_usage(m_root, p_usage)
     if p_usage.has_process_result or p_usage.has_terminal_size:
@@ -3786,6 +3843,10 @@ function transpile_file_to_result(path: String) -> TranspileResult:
     # Wave S2 terminal control, key input, and timing helpers (after record & optional types)
     for each l in get_c_terminal_helpers(p_usage.uses_raw_mode, p_usage.uses_terminal_size, p_usage.uses_read_key, p_usage.uses_sleep_ms):
         append l to out_lines
+
+    if p_usage.uses_math_helpers:
+        for each l in get_c_math_helpers():
+            append l to out_lines
 
     # Function prototypes
     for each f in functions:

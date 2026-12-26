@@ -135,6 +135,8 @@ function try_consume_unary_prefix(tokens: List<Token>, cur_pos: Int, end_pos: In
         return UnaryPrefixStep(matched=true, kind="builtin", val="character_of", next_pos=cur_pos + 2)
     if u_tok.value == "float" and cur_pos + 1 < end_pos and (tokens[cur_pos + 1].value == "of" or tokens[cur_pos + 1].value == "from"):
         return UnaryPrefixStep(matched=true, kind="builtin", val="float_of", next_pos=cur_pos + 2)
+    if u_tok.kind != "string" and u_tok.value == "int" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and (tokens[cur_pos + 1].value == "of" or tokens[cur_pos + 1].value == "from"):
+        return UnaryPrefixStep(matched=true, kind="builtin", val="int_of", next_pos=cur_pos + 2)
     return UnaryPrefixStep(matched=false, kind="", val="", next_pos=cur_pos)
 
 function scan_stop_tok_end(tokens: List<Token>, start_pos: Int, end_pos: Int, paren_map: List<Int>, base_pos: Int, stop_or_else: Bool, stop_arith: Bool) -> Int:
@@ -541,6 +543,10 @@ function parse_primary_or_prefix(tokens: List<Token>, cur_pos: Int, end_pos: Int
         set handled to true
     else if tok.kind != "string" and tok.value == "terminal" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "size":
         set prim_node to make_leaf("builtin", "terminal_size", tok.line)
+        set next_pos to cur_pos + 2
+        set handled to true
+    else if tok.kind != "string" and tok.value == "math" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].kind != "string" and tokens[cur_pos + 1].value == "pi":
+        set prim_node to make_leaf("builtin", "math_pi", tok.line)
         set next_pos to cur_pos + 2
         set handled to true
     else if tok.value == "argument" and cur_pos + 1 < end_pos and tokens[cur_pos + 1].value == "count":
